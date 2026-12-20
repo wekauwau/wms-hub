@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18
+    image: postgres:19
     container_name: wms-hub-postgres
     restart: unless-stopped
     environment:
@@ -11,11 +11,11 @@ services:
       - '5432:5432'
     volumes:
       - pgdata:/var/lib/postgresql
+      - ./db/roles/dev:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-wms-hub} -d ${POSTGRES_DB:-wms-hub}']
       interval: 5s
       timeout: 5s
       retries: 5
-
 volumes:
   pgdata:
