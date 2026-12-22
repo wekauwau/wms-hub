@@ -1,0 +1,29 @@
+-- atlas:import ../public.sql
+-- atlas:import ../functions/set_updated_at.sql
+-- atlas:import ../functions/is_valid_container_no.sql
+-- atlas:import receipts.sql
+
+-- NOTE: per-document rows, NOT a global container master: the same physical box
+-- number comes back on many trips and the shipping line owns it, not us.
+CREATE TABLE receipt_containers (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  receipt_id bigint NOT NULL REFERENCES receipts ON DELETE CASCADE,
+  container_no text NOT NULL,
+  seal_no text,
+  container_type text, -- 20GP, 40HC, ...
+  free_time_until date, -- demurrage/detention deadline
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+
+  CONSTRAINT ux_receipt_containers_no UNIQUE (receipt_id, container_no),
+  -- NOTE: target of the composite FK from receipt_lines: "this container belongs to this receipt"
+  CONSTRAINT ux_receipt_containers_id_receipt UNIQUE (id, receipt_id),
+  CONSTRAINT ck_container_no CHECK (is_valid_container_no(container_no)),
+  CONSTRAINT ck_seal_no_length CHECK (length(seal_no) <= 50),
+  CONSTRAINT ck_container_type_length CHECK (length(container_type) <= 20)
+);
+
+CREATE TRIGGER trg_receipt_containers_updated_at
+BEFORE UPDATE ON receipt_containers
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();

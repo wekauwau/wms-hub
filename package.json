@@ -9,8 +9,8 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "sqlfluff": "sqlfluff lint 'packages/**/*.sql' 'packages/**/*.sql.jinja'",
-    "sqlfluff:fix": "sqlfluff fix 'packages/**/*.sql' 'packages/**/*.sql.jinja'",
+    "sqlfluff": "sqlfluff lint db packages/api/db",
+    "sqlfluff:fix": "sqlfluff fix db packages/api/db",
     "check": "pnpm lint && pnpm format:check",
     "check:fix": "pnpm lint:fix && pnpm format",
     "prepare": "husky"
@@ -44,7 +44,7 @@
     "*.{json,yaml,yml,md}": [
       "prettier --write"
     ],
-    "packages/**/*.sql": [
+    "{db,packages/api/db}/**/*.sql": [
       "sqlfluff fix --dialect postgres"
     ]
   }
