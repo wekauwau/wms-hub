@@ -4,18 +4,34 @@ services:
     container_name: wms-hub-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-wms-hub}
-      POSTGRES_USER: ${POSTGRES_USER:-wms-hub}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wms-hub}
+      POSTGRES_DB: ${POSTGRES_DB:-wms_hub}
+      POSTGRES_USER: ${POSTGRES_USER:-wms_hub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wms_hub}
     ports:
       - '5432:5432'
     volumes:
       - pgdata:/var/lib/postgresql
+      # Note: /docker-entrypoint-initdb.d only runs on a brand-new empty pgdata volume.
+      # For existing volumes, apply db/roles/dev manually or recreate the volume.
       - ./db/roles/dev:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-wms-hub} -d ${POSTGRES_DB:-wms-hub}']
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-wms_hub} -d${POSTGRES_DB:-wms_hub}']
       interval: 5s
       timeout: 5s
       retries: 5
+
+  # Optional: run migrations with wms_owner
+  # migrate:
+  #   image: amacneil/dbmate
+  #   environment:
+  #     DATABASE_URL: ${MIGRATION_DATABASE_URL}
+  #     DBMATE_MIGRATIONS_DIR: /db/migrations
+  #   volumes:
+  #     - ./db:/db:ro
+  #   command: ["up"]
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+
 volumes:
   pgdata:
