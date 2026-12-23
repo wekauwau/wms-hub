@@ -75,3 +75,9 @@ EXECUTE FUNCTION set_updated_at();
 -- - `code` = source of truth, `path` = derived. Edit `code`, then `path` got derived via `set_location_path()` and `propagate_location_path()`
 -- - `UNIQUE (path)` is what enforces "code unique among siblings" (path is deterministic from parent + code),
 --   and gives a btree for `path = $1` lookups (barcode scan) and ORDER BY path
+
+CREATE TRIGGER trg_locations_sync_root_warehouse
+AFTER INSERT ON locations
+FOR EACH ROW
+WHEN (NEW.parent_id IS NULL AND pg_trigger_depth() = 0)
+EXECUTE FUNCTION sync_root_warehouse_id();

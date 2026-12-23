@@ -81,9 +81,17 @@ BEGIN
   END IF;
 
   IF p_serial_id IS NOT NULL AND NOT EXISTS (
-    SELECT 1 FROM item_serials WHERE id = p_serial_id AND status = 'in_stock'
+    SELECT 1
+    FROM item_serials s
+    JOIN locations loc ON loc.id = s.location_id
+    WHERE s.id = p_serial_id
+      AND s.item_id = v_line.item_id
+      AND s.status = 'in_stock'
+      AND loc.warehouse_id = v_line.warehouse_id
+      AND (p_lot_id IS NULL OR s.lot_id = p_lot_id)
   ) THEN
-    RAISE EXCEPTION 'serial % is not in stock', p_serial_id;
+    RAISE EXCEPTION 'serial % is not in stock in warehouse % for item %',
+      p_serial_id, v_line.warehouse_id, v_line.item_id;
   END IF;
 
   INSERT INTO stock_reservations (shipment_line_id, item_id, lot_id, serial_id, qty)
