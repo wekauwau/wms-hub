@@ -11,6 +11,7 @@
   },
   "devDependencies": {
     "@tsconfig/node26": "^26.0.2",
+    "kysely-codegen": "^0.20.0",
     "tsx": "^4.23.16"
   }
 }

@@ -9,8 +9,12 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "sqlfluff": "sqlfluff lint 'packages/**/*.sql' 'packages/**/*.sql.jinja'",
-    "sqlfluff:fix": "sqlfluff fix 'packages/**/*.sql' 'packages/**/*.sql.jinja'",
+    "sqlfluff": "sqlfluff lint db packages/api/db",
+    "sqlfluff:fix": "sqlfluff fix db packages/api/db",
+    "db:up": "DBMATE_MIGRATIONS_DIR=packages/api/db/migrations DBMATE_SCHEMA_FILE=packages/api/db/schema.sql dbmate --url \"$MIGRATION_DATABASE_URL\" up",
+    "db:dump": "DBMATE_MIGRATIONS_DIR=packages/api/db/migrations DBMATE_SCHEMA_FILE=packages/api/db/schema.sql dbmate --url \"$MIGRATION_DATABASE_URL\" dump",
+    "db:lint": "squawk packages/api/db/migrations",
+    "db:codegen": "pnpm --filter @wms-hub/api exec kysely-codegen --url \"$DATABASE_URL\" --out-file src/db/types.ts",
     "check": "pnpm lint && pnpm format:check",
     "check:fix": "pnpm lint:fix && pnpm format",
     "prepare": "husky"
@@ -31,6 +35,7 @@
     "lint-staged": "^17.4.1",
     "prettier": "^3.9.6",
     "prettier-plugin-organize-imports": "^4.3.0",
+    "squawk-cli": "^2.75.0",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.68.0",
     "vue-eslint-parser": "^10.4.1",
@@ -44,7 +49,7 @@
     "*.{json,yaml,yml,md}": [
       "prettier --write"
     ],
-    "packages/**/*.sql": [
+    "{db,packages/api/db}/**/*.sql": [
       "sqlfluff fix --dialect postgres"
     ]
   }
