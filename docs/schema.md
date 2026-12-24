@@ -1,6 +1,6 @@
 # WMS Hub: database design
 
-PostgreSQL 19 (needs 18+ for `uuidv7()`), single-tenant (one company per deployment), self-managed warehouses (the company owns the goods, no stock-owner dimension). Schema is managed declaratively with Atlas: `packages/api/db/schema/` (entry point `main.sql`, files wired with `-- atlas:import`).
+PostgreSQL 19 (needs 18+ for `uuidv7()`), single-tenant (one company per deployment), self-managed warehouses (the company owns the goods, no stock-owner dimension). Migrations are managed with `dbmate` (`packages/api/db/migrations`, dumping `packages/api/db/schema.sql`), paired with `squawk` for DDL checks and `kysely-codegen` for TypeScript DB types; cluster roles live in `db/roles/dev/01_roles.sql` and role grants live in `packages/api/db/grants.sql`.
 
 - [1. Overview](#1-overview)
 - [2. Conventions](#2-conventions)
@@ -25,9 +25,9 @@ Three PostgreSQL schemas, separated so permissions can be enforced per schema:
 | `ledger` | append-only facts: `stock_movements`, `document_status_events` | `INSERT` + `SELECT` on movements, `SELECT` on events |
 | `audit` | append-only change log of master data/RBAC | `SELECT` only (rows are written by trigger) |
 
-Numbers: 29 tables, 3 views, 18 functions, 52 triggers.
+Numbers: 29 tables, 3 views, 19 functions, 53 triggers.
 
-```
+```text
 public
   Identity & access   users, roles, permissions, role_permissions, user_roles
   Locations           uoms, locations
@@ -39,6 +39,7 @@ public
   Views               v_locations_effective, v_incoming, v_stock_overview
 ledger                stock_movements, document_status_events
 audit                 change_log
+
 ```
 
 Core idea: **`ledger.stock_movements` is the source of truth for stock.** Everything else about stock (`stock_balances`, serial and pallet locations, received/picked/shipped quantities, reservation consumption) is derived from it by one trigger, in the same transaction, and the app role cannot write those tables directly.
@@ -79,6 +80,7 @@ erDiagram
   stock_movements ||--o| stock_movements : "reversal_of"
   receipts ||--o{ document_status_events : ""
   shipments ||--o{ document_status_events : ""
+
 ```
 
 ## 2. Conventions
@@ -90,14 +92,15 @@ Dual ID everywhere an entity is addressed from outside:
 ```sql
 id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- internal: FKs, joins. Never leaves the API
 public_id uuid   NOT NULL UNIQUE DEFAULT uuidv7()            -- external: URLs, API payloads
+
 ```
 
-- `bigint` internally: half the index size of uuid on FK-heavy tables (balances, ledger).
-- `uuidv7` (time-ordered, PG18+): the unique index on `public_id` is append-mostly, so no random-insert page splits. Trade-off: it leaks creation time (ms), harmless here because `created_at` is exposed anyway. Reconsider if third parties ever receive document ids.
-- A table gets a `public_id` only if an API route addresses a single row of it by itself.
+* `bigint` internally: half the index size of uuid on FK-heavy tables (balances, ledger).
+* `uuidv7` (time-ordered, PG18+): the unique index on `public_id` is append-mostly, so no random-insert page splits. Trade-off: it leaks creation time (ms), harmless here because `created_at` is exposed anyway. Reconsider if third parties ever receive document ids.
+* A table gets a `public_id` only if an API route addresses a single row of it by itself.
 
 | Category | Rule | Tables |
-|---|---|---|
+| --- | --- | --- |
 | Entity | `id` + `public_id` + business key | `users`, `user_roles`, `locations`, `items`, `lots`, `item_serials`, `handling_units`, `partners`, `receipts`, `shipments` |
 | Lookup (admin-managed) | `id` only, unique `code`/`name`, API addresses it by that | `roles`, `permissions`, `uoms` |
 | Child/line | `id` only, `line_no` unique per parent, addressed through the parent | `receipt_lines`, `shipment_lines`, `*_containers`, `stock_reservations` |
@@ -110,14 +113,14 @@ Human-readable business keys are separate from ids: `sku`, partner `code`, locat
 
 ### 2.2 Quantities and units
 
-- Every quantity (documents, ledger, balances, capacity of a bin in `uoms`) is `decimal(18,4)` in the **item's base UoM**. `item_uoms` only converts user input/display (`1 uom = factor base units`, same dimension only).
-- `uoms` is one table for item units and location capacity units, with a `dimension` (`count`, `mass`, `volume`, `length`, `area`).
-- `items.tracking` (`none | lot | serial`) and `items.base_uom_id` are frozen once the item appears in a movement or a document line.
+* Every quantity (documents, ledger, balances, capacity of a bin in `uoms`) is `decimal(18,4)` in the **item's base UoM**. `item_uoms` only converts user input/display (`1 uom = factor base units`, same dimension only).
+* `uoms` is one table for item units and location capacity units, with a `dimension` (`count`, `mass`, `volume`, `length`, `area`).
+* `items.tracking` (`none | lot | serial`) and `items.base_uom_id` are frozen once the item appears in a movement or a document line.
 
 ### 2.3 Deleting
 
 | Kind | Policy |
-|---|---|
+| --- | --- |
 | Users | soft delete (`deleted_at`) |
 | Locations | hard delete allowed only while unused. A subtree is removed in one statement (`DELETE ... WHERE path <@ 'KRW'`). A location with movement history can only be deactivated (`is_active = false`) |
 | Documents | never deleted once created (creation logs a status event, FK is RESTRICT): cancel instead |
@@ -126,14 +129,14 @@ Human-readable business keys are separate from ids: `sku`, partner `code`, locat
 
 ### 2.4 Naming
 
-`ck_*` CHECK, `ux_*` unique, `ix_*` index, `fk_*` named (composite) FK, `trg_<table>_*` triggers, `seq_*` sequences, enums `<concept>` in snake_case. Constraint names are part of the API contract: see [8.4](#84-error-mapping).
+`ck_*` CHECK, `ux_*` unique, `ix_*` index, `fk_*` named (composite) FK, `trg_<table>_*` triggers, `seq_*` sequences, enums `<concept>` in snake_case. Constraint names are part of the API contract: see [8.4](https://www.google.com/search?q=%2384-error-mapping).
 
 ## 3. Domains and tables
 
 ### 3.1 Identity & access
 
 | Table | Purpose |
-|---|---|
+| --- | --- |
 | `users` | accounts, soft-deleted. `email` lowercase, unique among active users |
 | `roles`, `permissions` | admin-managed catalogs, no `public_id` |
 | `role_permissions` | PK `(role_id, permission_id)`, extra index on `permission_id` |
@@ -146,20 +149,21 @@ Authorization is permission based: `user_has_permission(user_id, 'movement.overr
 `locations` is one ltree-based tree for all five types: `warehouse > zone > aisle > shelf > bin`.
 
 | Column | Notes |
-|---|---|
+| --- | --- |
 | `code` | `[A-Z0-9_]+`, source of truth (no `-`, no `.`) |
 | `path` (ltree) | **derived** from parent path + `code`. `UNIQUE (path)` is what enforces sibling-unique codes and gives a btree for barcode lookups |
-| `warehouse_id` | **derived**, self for warehouses |
+| `warehouse_id` | **derived**, self for warehouses (synced via `sync_root_warehouse_id` `AFTER INSERT`) |
 | `type` | immutable |
-| `purpose` | `storage | receiving | shipping | quarantine`. Set on **zones only**. Bins inherit it from their zone ancestor (`v_locations_effective`) |
+| `purpose` | `storage |
 | `is_active` | own flag. *Effective* active = itself and all ancestors (view) |
 | `capacity`, `uom_id` | both or neither, positive |
 | `address`, `description` | warehouses only |
 
 Hierarchy rules (trigger `set_location_path`, error constraint `ck_location_hierarchy`):
-- a child's type must come after its parent's in the enum order (`warehouse < zone < aisle < shelf < bin`), which also makes cycles impossible;
-- only zones may sit directly under a warehouse, so every aisle/shelf/bin has a zone ancestor;
-- levels may be skipped: a `bin` can sit directly under a `zone` (docks, staging lanes, floor bays for big items like car bodies).
+
+* a child's type must come after its parent's in the enum order (`warehouse < zone < aisle < shelf < bin`), which also makes cycles impossible;
+* only zones may sit directly under a warehouse, so every aisle/shelf/bin has a zone ancestor;
+* levels may be skipped: a `bin` can sit directly under a `zone` (docks, staging lanes, floor bays for big items like car bodies).
 
 Renaming a location or moving a subtree rewrites `path` (and `warehouse_id`) of all descendants in one statement (`propagate_location_path`). **Printed barcodes encode the path, so a rename means reprinting labels.**
 
@@ -168,14 +172,14 @@ Stock lives in **bins only**. A "bin" is any storage position of any size (rack 
 ### 3.3 Master data
 
 | Table | Purpose |
-|---|---|
+| --- | --- |
 | `uoms` | units (`PCS`, `BOX`, `KG`, `PLT`...) with a dimension |
 | `items` | `sku`, `base_uom_id`, `tracking`, weight/dimensions, `is_active` |
 | `item_uoms` | conversion `(item, uom) -> factor`, dimension-checked against the base UoM |
 | `lots` | `(item, lot_no)`, optional manufacture/expiry dates. Only for lot-tracked items (composite FK) |
 | `item_serials` | one row per physical unit of a serial-tracked item. `status`, `location_id`, `handling_unit_id` are **caches written by the ledger trigger only** |
 | `partners` | every external party (code, name, tax id, contact) |
-| `partner_roles` | `(partner_id, role)` with `supplier | customer | carrier`. A company can have several roles |
+| `partner_roles` | `(partner_id, role)` with `supplier |
 
 Serial status: `registered` (known, not received) → `in_stock` → `shipped | returned | scrapped`. A reversal of a receive returns it to `registered`.
 
@@ -189,31 +193,32 @@ Contents are not stored on the pallet: they are the `stock_balances` rows with t
 
 Same shape for both directions:
 
-```
+```text
 receipts  / shipments                header: doc_no, warehouse, partner (supplier / customer), flow, status, dates
   *_lines                            item, qty (base UoM), line_no, optional container; derived quantities
   *_containers                       container_no (ISO 6346 check digit), seal, type, free-time deadline
   *_local          (1:1)             truck plate, driver, delivery note no. (surat jalan), carrier
   *_international  (1:1)             BL no., vessel/voyage, ports, ETD/ETA, customs doc (PIB/PEB), carrier
+
 ```
 
-- `flow` is `local | international`. The detail table of the other flow can't be attached (composite FK `(id, flow)`), and `flow` can't be changed once a detail exists.
-- The partner must really have the right role (composite FK to `partner_roles`: a supplier on receipts, a customer on shipments, a carrier on the detail tables).
-- Containers are **per-document rows, not a global master**: the same physical box number returns on many trips and belongs to the shipping line. A line's container must belong to the same document.
-- Derived quantities, maintained by the ledger trigger (the app role can't write them): `receipt_lines.received_qty`, `shipment_lines.picked_qty`, `shipment_lines.shipped_qty` (`shipped <= picked <= qty`).
-- Status transitions are logged by trigger into `ledger.document_status_events` (who/when/from/to). A receipt is an expected-receipt (ASN) record; the ERP/PO number is the text column `external_ref`.
-- Statuses: receipts `expected, in_transit, arrived, receiving, completed, cancelled`; shipments `draft, confirmed, picking, staged, shipped, cancelled`. The DB does not enforce the transition graph (app responsibility).
+* `flow` is `local | international`. The detail table of the other flow can't be attached (composite FK `(id, flow)`), and `flow` can't be changed once a detail exists.
+* The partner must really have the right role (composite FK to `partner_roles`: a supplier on receipts, a customer on shipments, a carrier on the detail tables).
+* Containers are **per-document rows, not a global master**: the same physical box number returns on many trips and belongs to the shipping line. A line's container must belong to the same document.
+* Derived quantities, maintained by the ledger trigger (the app role can't write them): `receipt_lines.received_qty`, `shipment_lines.picked_qty`, `shipment_lines.shipped_qty` (`shipped <= picked <= qty`).
+* Status transitions are logged by trigger into `ledger.document_status_events` (who/when/from/to). A receipt is an expected-receipt (ASN) record; the ERP/PO number is the text column `external_ref`.
+* Statuses: receipts `expected, in_transit, arrived, receiving, completed, cancelled`; shipments `draft, confirmed, picking, staged, shipped, cancelled`. The DB does not enforce the transition graph (app responsibility).
 
 ### 3.6 Stock state
 
-- `stock_balances`: derived cache, key `(item_id, location_id, lot_id, handling_unit_id)` with `NULLS NOT DISTINCT`, `CHECK (qty >= 0)`. Rows stay at 0.
-- `stock_reservations`: soft, warehouse-level promises for a shipment line (see [4.4](#44-reservations)).
+* `stock_balances`: derived cache, key `(item_id, location_id, lot_id, handling_unit_id)` with `NULLS NOT DISTINCT`, `CHECK (qty >= 0)`. Rows stay at 0.
+* `stock_reservations`: soft, warehouse-level promises for a shipment line (see [4.4](https://www.google.com/search?q=%2344-reservations)).
 
 ### 3.7 Ledger and audit
 
-- `ledger.stock_movements`: see [4](#4-the-stock-model).
-- `ledger.document_status_events`: exactly one of `receipt_id`/`shipment_id`.
-- `audit.change_log`: `table_name`, `action`, `row_id`, `row_public_id`, `row_key` (business-key snapshot, since locations are hard-deleted), `old_data`/`new_data` (jsonb), `actor_id`, `occurred_at`. UPDATE rows only contain the changed columns, an UPDATE that changed nothing but `updated_at` is not logged. Excluded columns: `users.password_hash`, `locations.path`. Audited tables: users, roles, permissions, role_permissions, user_roles, uoms, locations, items, item_uoms, partners, partner_roles.
+* `ledger.stock_movements`: see [4](https://www.google.com/search?q=%234-the-stock-model).
+* `ledger.document_status_events`: exactly one of `receipt_id`/`shipment_id`.
+* `audit.change_log`: `table_name`, `action`, `row_id`, `row_public_id`, `row_key` (business-key snapshot, since locations are hard-deleted), `old_data`/`new_data` (jsonb), `actor_id`, `occurred_at`. UPDATE rows only contain the changed columns, an UPDATE that changed nothing but `updated_at` is not logged. Excluded columns: `users.password_hash`, `locations.path`. Audited tables: users, roles, permissions, role_permissions, user_roles, uoms, locations, items, item_uoms, partners, partner_roles.
 
 ## 4. The stock model
 
@@ -222,14 +227,14 @@ receipts  / shipments                header: doc_no, warehouse, partner (supplie
 `ledger.stock_movements`: append-only, `qty > 0` in base UoM, direction comes from `from`/`to`:
 
 | `movement_type` | from | to | Notes |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `receive` | outside (`NULL`) | bin | may reference a `receipt_line_id` |
 | `putaway`, `transfer` | bin | bin | also pack/unpack: same bin, different handling unit |
 | `pick` | bin | bin | references a `shipment_line_id`, consumes reservations |
 | `ship` | bin | outside | references a `shipment_line_id` |
 | `adjust_in` | outside | bin | count correction |
-| `adjust_out`, `scrap`, `return_to_supplier` | bin | outside | |
-| `reversal` | inverse of an earlier row | | `reversal_of_id`, the only way to correct a mistake |
+| `adjust_out`, `scrap`, `return_to_supplier` | bin | outside |  |
+| `reversal` | inverse of an earlier row |  | `reversal_of_id`, the only way to correct a mistake |
 
 Other columns: `item_id`, `lot_id`, `serial_id`, `from/to_handling_unit_id`, `reason_code` (`qc_pending, qc_failed, damaged, expired, customs_hold, released, count_correction, other`), `move_group_id` (rows of one physical action, e.g. a pallet move = one row per item/lot on it), `idempotency_key`, `actor_id`, `occurred_at` (business time), `created_at`.
 
@@ -240,12 +245,13 @@ What happens on `INSERT` (all in the caller's transaction):
 3. Deferred constraint trigger: at `COMMIT`, every pallet touched has all its stock in one location.
 
 Rules worth knowing:
-- **Tracking:** `none` items: no lot/serial. `lot` items: `lot_id` required. `serial` items: `serial_id` required, `qty = 1`, and the serial must really be at the stated source (`status = in_stock`, same bin and pallet). Receiving a unit that is already in stock is rejected.
-- **Inactive locations:** moving *into* an effectively inactive location is always rejected. Moving *out* of one (evacuation, e.g. a collapsed rack) requires the `movement.override` permission in that warehouse (SQLSTATE `42501`).
-- **Warehouses:** both ends must be in the same warehouse (inter-warehouse transfers are deferred).
-- **Reversals:** must be the exact inverse (item, lot, serial, qty, locations, pallets swapped), once per movement, never a reversal of a reversal. They copy the document reference of the original, so `received_qty`/`picked_qty`/`shipped_qty` are corrected. A reversed *pick* does not re-open the consumed reservation (reserve again).
-- **Over-receipt** is allowed (`received_qty` may exceed `expected_qty`); **over-picking** is not (`ck_picked_qty`).
-- **Pallets:** moving a whole pallet = one row per item/lot with `from_handling_unit_id = to_handling_unit_id`, in one transaction. Moving only part of it while leaving the rest behind fails at commit. A pallet whose last stock leaves has no location.
+
+* **Tracking:** `none` items: no lot/serial. `lot` items: `lot_id` required. `serial` items: `serial_id` required, `qty = 1`, and the serial must really be at the stated source (`status = in_stock`, same bin and pallet). Receiving a unit that is already in stock is rejected.
+* **Inactive locations:** moving *into* an effectively inactive location is always rejected. Moving *out* of one (evacuation, e.g. a collapsed rack) requires the `movement.override` permission in that warehouse (SQLSTATE `42501`).
+* **Warehouses:** both ends must be in the same warehouse (inter-warehouse transfers are deferred).
+* **Reversals:** must be the exact inverse (item, lot, serial, qty, locations, pallets swapped), once per movement, never a reversal of a reversal. They copy the document reference of the original, so `received_qty`/`picked_qty`/`shipped_qty` are corrected. A reversed *pick* does not re-open the consumed reservation (reserve again).
+* **Over-receipt** is allowed (`received_qty` may exceed `expected_qty`); **over-picking** is not (`ck_picked_qty`).
+* **Pallets:** moving a whole pallet = one row per item/lot with `from_handling_unit_id = to_handling_unit_id`, in one transaction. Moving only part of it while leaving the rest behind fails at commit. A pallet whose last stock leaves has no location.
 
 ### 4.2 Balances
 
@@ -265,12 +271,13 @@ FROM stock_balances b
 FULL JOIN l ON l.item_id = b.item_id AND l.location_id = b.location_id
   AND l.lot_id IS NOT DISTINCT FROM b.lot_id AND l.handling_unit_id IS NOT DISTINCT FROM b.handling_unit_id
 WHERE coalesce(b.qty, 0) <> coalesce(l.q, 0);
+
 ```
 
 ### 4.3 Stock types (`v_stock_overview`, per warehouse and item)
 
 | Column | Meaning |
-|---|---|
+| --- | --- |
 | `on_hand` | everything physically in bins |
 | `unavailable` | on-hand outside effectively active `storage` locations: receiving docks, shipping staging, quarantine, inactive locations |
 | `reserved` | open reservations not yet picked |
@@ -286,18 +293,19 @@ Quarantine is a **location-based** hold: a zone with `purpose = quarantine`. Ent
 
 Soft (warehouse-level) promises: "N of item X are promised to this shipment line". No location: the pick decides where it comes from.
 
-- Create **only** with `reserve_stock(shipment_line_id, qty, lot_id := NULL, serial_id := NULL)`. It takes an advisory lock per `(warehouse, item)`, checks `qty <= available` (and the lot's availability for lot-specific requests) and raises (`P0001`) otherwise. Direct `INSERT` is not granted to the app role.
-- `lot_id NULL` = any lot. Serial-tracked items reserve a specific unit (`serial_id`, `qty = 1`), once (partial unique index), only while `in_stock`.
-- A `pick` movement against the line consumes its open reservations, most specific first (`fulfilled_qty`, status `fulfilled`).
-- Status `short` is meant for "no longer covered by available stock" (e.g. after stock moved to quarantine). It is set by the app or a job; the DB does not flip it. Availability simply goes down.
-- Releasing a reservation: update `status` to `released` (the app role may update that column only).
+* Create **only** with `reserve_stock(shipment_line_id, qty, lot_id := NULL, serial_id := NULL)`. It takes an advisory lock per `(warehouse, item)`, checks `qty <= available` (and the lot's availability for lot-specific requests) and raises (`P0001`) otherwise. Direct `INSERT` is not granted to the app role.
+* `lot_id NULL` = any lot. Serial-tracked items reserve a specific unit (`serial_id`, `qty = 1`), once (partial unique index), only while `in_stock`, matching the shipment's warehouse, item, and optional lot.
+* A `pick` movement against the line consumes its open reservations, most specific first (`fulfilled_qty`, status `fulfilled`).
+* Status `short` is meant for "no longer covered by available stock" (e.g. after stock moved to quarantine). It is set by the app or a job; the DB does not flip it. Availability simply goes down.
+* Releasing a reservation: update `status` to `released` (the app role may update that column only).
 
 ## 5. Integrity map: where each rule is enforced
 
 | Rule | Enforced by |
-|---|---|
+| --- | --- |
 | Location code charset, upper case | trigger (early, clean error) + `ck_code_format` |
 | Hierarchy order, only zones under warehouse, type immutable | `set_location_path` (`ck_location_hierarchy`) |
+| Root warehouse `warehouse_id` self-reference | `sync_root_warehouse_id` (`trg_locations_sync_root_warehouse`) |
 | Root ⇔ warehouse, zone ⇔ purpose, capacity needs unit | `ck_root_is_warehouse`, `ck_purpose_zone_only`, `ck_capacity_with_uom` |
 | Sibling codes unique, `path = lookup` | `ux_locations_path` |
 | Subtree path stays consistent | `propagate_location_path` (one statement, no recursion) |
@@ -319,15 +327,16 @@ Soft (warehouse-level) promises: "N of item X are promised to this shipment line
 | No double posting on retry | `ux_stock_movements_idempotency_key` |
 | Ledger/audit immutable | no UPDATE/DELETE/TRUNCATE grants + `forbid_modification` trigger + owner/app role separation |
 | Balances, serial/pallet caches, document quantities written by the ledger only | column-level grants + `SECURITY DEFINER` trigger |
-| Reservation never exceeds availability | `reserve_stock()` (advisory lock), no direct INSERT; serial once: `ux_stock_reservations_serial_open` |
+| Reservation never exceeds availability; serial matches warehouse/item/lot | `reserve_stock()` (advisory lock), no direct INSERT; serial once: `ux_stock_reservations_serial_open` |
 | Soft-deleted users cannot act | `user_has_permission`, `validate_stock_movement` actor check |
 
 ## 6. Functions and triggers
 
 | Function | Where | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | `set_updated_at` | `BEFORE UPDATE` on every table with `updated_at` | timestamp |
 | `set_location_path` | `locations` BEFORE INSERT/UPDATE OF parent_id, code, type | path/warehouse derivation, hierarchy guard |
+| `sync_root_warehouse_id` | `locations` AFTER INSERT, `WHEN parent_id IS NULL AND pg_trigger_depth() = 0` | backfill root warehouse `warehouse_id = id` |
 | `propagate_location_path` | `locations` AFTER UPDATE, `WHEN path changed AND pg_trigger_depth() = 0` | subtree rewrite. **Not** `UPDATE OF path`: column-specific triggers ignore columns changed by BEFORE triggers |
 | `check_is_warehouse(col)` | several | "this FK must be a warehouse" |
 | `check_item_uom_dimension` | `item_uoms` | same dimension as the base UoM |
@@ -336,7 +345,7 @@ Soft (warehouse-level) promises: "N of item X are promised to this shipment line
 | `current_actor_id()` | helper | reads `app.user_id` |
 | `user_has_permission` | app/triggers | permission check |
 | `log_document_status` | `receipts`/`shipments` AFTER INSERT/UPDATE OF status | status events (`SECURITY DEFINER`) |
-| `reserve_stock` | called by the API | guarded reservation (`SECURITY DEFINER`) |
+| `reserve_stock` | called by the API | guarded reservation (`SECURITY DEFINER`, verifies serial item/lot/warehouse) |
 | `forbid_modification` | ledger/audit tables | append-only guard |
 | `ledger.validate_stock_movement` | `stock_movements` BEFORE INSERT | validation (`SECURITY DEFINER`) |
 | `ledger.apply_stock_movement` | `stock_movements` AFTER INSERT | derived state (`SECURITY DEFINER`) |
@@ -348,21 +357,21 @@ All `SECURITY DEFINER` functions pin `search_path = pg_catalog, public, pg_temp`
 
 ## 7. Security model
 
-Roles (cluster-level, created outside Atlas by `db/roles/<env>/*.sql`):
+Roles (cluster-level, created outside `dbmate` by `db/roles/dev/01_roles.sql` in local dev):
 
 | Role | Use |
-|---|---|
-| `wms_owner` | owns every object, runs migrations and `grants.sql`, never used by the app at runtime. Being a different role from `wms_app` is what stops the app from disabling triggers |
+| --- | --- |
+| `wms_owner` | owns every object, runs `dbmate` migrations and `grants.sql`, never used by the app at runtime. Being a different role from `wms_app` is what stops the app from disabling triggers |
 | `wms_app` | the API (`DATABASE_URL`) |
 | `wms_ro` | reporting, `SELECT` only |
 
-What `wms_app` can **not** do (see `db/grants.sql`, verified by tests):
+What `wms_app` can **not** do (see `packages/api/db/grants.sql`, verified by tests):
 
-- write `stock_balances` at all;
-- write the cache columns `item_serials.{status,location_id,handling_unit_id}` and `handling_units.location_id` (column-level grants);
-- write `receipt_lines.received_qty`, `shipment_lines.{picked_qty,shipped_qty}`, `stock_reservations.fulfilled_qty`, or `INSERT` a reservation directly (use `reserve_stock()`);
-- `UPDATE`/`DELETE`/`TRUNCATE` the ledger, or `INSERT` into `document_status_events`/`change_log`;
-- call `ledger.apply_balance()` / `lock_and_check_location()` (execute revoked), alter triggers, or create objects.
+* write `stock_balances` at all;
+* write the cache columns `item_serials.{status,location_id,handling_unit_id}` and `handling_units.location_id` (column-level grants);
+* write `receipt_lines.received_qty`, `shipment_lines.{picked_qty,shipped_qty}`, `stock_reservations.fulfilled_qty`, or `INSERT` a reservation directly (use `reserve_stock()`);
+* `UPDATE`/`DELETE`/`TRUNCATE` the ledger, or `INSERT` into `document_status_events`/`change_log`;
+* call `ledger.apply_balance()` / `lock_and_check_location()` (execute revoked), alter triggers, or create objects.
 
 `grants.sql` is idempotent and must be re-run after every migration (`GRANT ... ON ALL TABLES` only covers existing tables).
 
@@ -375,28 +384,29 @@ BEGIN;
 SELECT set_config('app.user_id', $1, true);   -- users.id (bigint, as text). `true` = local to the transaction
 -- ... statements ...
 COMMIT;                                       -- the pallet check runs here
+
 ```
 
 `app.user_id` feeds the ledger actor, status events and the audit log. Movements and status events fail without it; audit rows get a `NULL` actor.
 
 ### 8.2 Posting movements
 
-- Generate an `idempotency_key` (uuidv7) on the client per user action. On a unique violation of `ux_stock_movements_idempotency_key`, load the existing row and return it.
-- **Lock order:** inside one movement the trigger already orders its two balance updates. For many movements in one transaction (receipt/pick list), **sort them by `(item_id, location_id, lot_id, handling_unit_id)` before inserting**. Retry the transaction on `40P01` (deadlock) and `40001`.
-- Pallet moves: all rows of the pallet in one transaction, sharing a `move_group_id` (`SELECT nextval('ledger.seq_move_group')`).
-- Corrections: post a `reversal` (it needs `reversal_of_id`; copying item/qty/lot/serial, swapped locations/pallets).
-- `id` order is insertion order, not commit order: do not tail the ledger with `id > last_seen`.
+* Generate an `idempotency_key` (uuidv7) on the client per user action. On a unique violation of `ux_stock_movements_idempotency_key`, load the existing row and return it.
+* **Lock order:** inside one movement the trigger already orders its two balance updates. For many movements in one transaction (receipt/pick list), **sort them by `(item_id, location_id, lot_id, handling_unit_id)` before inserting**. Retry the transaction on `40P01` (deadlock) and `40001`.
+* Pallet moves: all rows of the pallet in one transaction, sharing a `move_group_id` (`SELECT nextval('ledger.seq_move_group')`).
+* Corrections: post a `reversal` (it needs `reversal_of_id`; copying item/qty/lot/serial, swapped locations/pallets).
+* `id` order is insertion order, not commit order: do not tail the ledger with `id > last_seen`.
 
 ### 8.3 Reading
 
-- API payloads use `public_id`; resolve to `id` inside SQL (`... WHERE public_id = $1`), never with an extra round trip. Never serialize `id`.
-- `node-postgres` returns `bigint` as a string. Keep internal ids as strings (or set a `BigInt` type parser).
-- Free-text scans resolve business keys (location path, SKU, SSCC): `GET /scan/{code}`.
+* API payloads use `public_id`; resolve to `id` inside SQL (`... WHERE public_id = $1`), never with an extra round trip. Never serialize `id`.
+* `node-postgres` returns `bigint` as a string. Keep internal ids as strings (or set a `BigInt` type parser).
+* Free-text scans resolve business keys (location path, SKU, SSCC): `GET /scan/{code}`.
 
 ### 8.4 Error mapping
 
 | Signal | Meaning |
-|---|---|
+| --- | --- |
 | `ck_qty_non_negative` (`23514`) | insufficient stock at the source |
 | `ux_stock_movements_idempotency_key` (`23505`) | replay: return the original result |
 | `ux_stock_movements_reversal_of` (`23505`) | already reversed |
@@ -414,16 +424,17 @@ COMMIT;                                       -- the pallet check runs here
 
 Setup order for a new database:
 
-1. Roles: `db/roles/dev/01-roles.sql` runs automatically on the first start of an empty Docker volume (dev passwords). Other environments: create the same roles with real secrets.
-2. Schema: `atlas migrate apply` as `wms_owner` (`DATABASE_URL_OWNER`).
-3. Grants: `psql "$DATABASE_URL_OWNER" -v ON_ERROR_STOP=1 -f packages/api/db/grants.sql`.
+1. Roles: `db/roles/dev/01_roles.sql` runs automatically on the first start of an empty Docker volume (dev passwords). Other environments: create the same roles with real secrets.
+2. Schema: run `pnpm db:up` (`dbmate` against `MIGRATION_DATABASE_URL` as `wms_owner`, writing `packages/api/db/schema.sql`).
+3. Grants: `psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/api/db/grants.sql`.
+4. Types & lint: run `pnpm db:lint` (`squawk`) and `pnpm db:codegen` (`kysely-codegen`) as needed.
 
 Notes:
-- `docker-entrypoint-initdb.d` scripts run only on an empty data directory. After switching the image from 18 to 19, an existing dev volume may still hold the old cluster (the image keeps data in a per-major-version directory): use `docker compose down -v` for a clean dev start, otherwise the init scripts won't run.
-- Grants live outside Atlas on purpose: roles are cluster-level and the Atlas dev database doesn't have them, which would make `atlas migrate diff` fail on any `GRANT`.
-- `ltree` is a trusted extension, so the database owner can create it.
-- Suggested scripts: `"db:diff": "atlas migrate diff --env local"`, `"db:apply": "atlas migrate apply --env local && psql \"$DATABASE_URL_OWNER\" -f db/grants.sql"`.
-- Run the reconciliation query ([4.2](#42-balances)) in CI or as a nightly job.
+
+* `docker-entrypoint-initdb.d` scripts run only on an empty data directory. After switching the image from 18 to 19, an existing dev volume may still hold the old cluster (the image keeps data in a per-major-version directory): use `docker compose down -v` for a clean dev start, otherwise the init scripts won't run.
+* Grants live outside `dbmate` migrations on purpose so they can be re-applied idempotently after any DDL change.
+* `ltree` is a trusted extension, so the database owner can create it.
+* Run the reconciliation query ([4.2](https://www.google.com/search?q=%2342-balances)) in CI or as a nightly job.
 
 ## 10. Deferred
 
@@ -431,13 +442,12 @@ Inter-warehouse transfers (in-transit stock), dock doors and appointment schedul
 
 ## Appendix A: column reference (generated)
 
-Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Constraints, indexes and triggers: see the SQL files, one per table.
-
+Generated from the live PostgreSQL 19 schema (`wms_hub`) after applying migrations. Constraints, indexes and triggers: see the migration SQL and `packages/api/db/schema.sql`.
 
 ### `audit.change_log`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `table_name` | text | no |  |
 | `action` | text | no |  |
@@ -452,7 +462,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `ledger.document_status_events`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `receipt_id` | bigint | yes |  |
 | `shipment_id` | bigint | yes |  |
@@ -464,7 +474,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `ledger.stock_movements`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `item_id` | bigint | no |  |
 | `lot_id` | bigint | yes |  |
@@ -488,7 +498,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.handling_units`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
 | `warehouse_id` | bigint | no |  |
@@ -502,7 +512,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.item_serials`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
 | `item_id` | bigint | no |  |
@@ -518,7 +528,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.item_uoms`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `item_id` | bigint | no |  |
 | `uom_id` | bigint | no |  |
 | `factor` | numeric(18,6) | no |  |
@@ -528,7 +538,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.items`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
 | `sku` | text | no |  |
@@ -547,7 +557,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.locations`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
 | `warehouse_id` | bigint | no |  |
@@ -568,7 +578,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.lots`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
 | `item_id` | bigint | no |  |
@@ -582,7 +592,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.partner_roles`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `partner_id` | bigint | no |  |
 | `role` | partner_role | no |  |
 | `created_at` | timestamp with time zone | no | `now()` |
@@ -590,7 +600,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.partners`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
 | `code` | text | no |  |
@@ -607,7 +617,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.permissions`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `name` | text | no |  |
 | `description` | text | yes |  |
@@ -617,7 +627,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.receipt_containers`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `receipt_id` | bigint | no |  |
 | `container_no` | text | no |  |
@@ -630,7 +640,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.receipt_international`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `receipt_id` | bigint | no |  |
 | `flow` | document_flow | no | `generated 'international'::document_flow` |
 | `carrier_id` | bigint | yes |  |
@@ -649,7 +659,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.receipt_lines`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `receipt_id` | bigint | no |  |
 | `line_no` | smallint | no |  |
@@ -663,7 +673,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.receipt_local`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `receipt_id` | bigint | no |  |
 | `flow` | document_flow | no | `generated 'local'::document_flow` |
 | `carrier_id` | bigint | yes |  |
@@ -677,10 +687,10 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.receipts`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
-| `doc_no` | text | no | `('RCV-'::text \|\| lpad((nextval('seq_receipt_doc_no'::regclass))::...` |
+| `doc_no` | text | no | `('RCV-'::text || lpad((nextval('seq_receipt_doc_no'::regclass))::...` |
 | `warehouse_id` | bigint | no |  |
 | `supplier_id` | bigint | no |  |
 | `supplier_role` | partner_role | no | `generated 'supplier'::partner_role` |
@@ -695,7 +705,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.role_permissions`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `role_id` | bigint | no |  |
 | `permission_id` | bigint | no |  |
 | `created_at` | timestamp with time zone | no | `now()` |
@@ -703,7 +713,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.roles`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `name` | text | no |  |
 | `description` | text | yes |  |
@@ -713,7 +723,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.shipment_containers`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `shipment_id` | bigint | no |  |
 | `container_no` | text | no |  |
@@ -726,7 +736,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.shipment_international`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `shipment_id` | bigint | no |  |
 | `flow` | document_flow | no | `generated 'international'::document_flow` |
 | `carrier_id` | bigint | yes |  |
@@ -745,7 +755,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.shipment_lines`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `shipment_id` | bigint | no |  |
 | `line_no` | smallint | no |  |
@@ -760,7 +770,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.shipment_local`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `shipment_id` | bigint | no |  |
 | `flow` | document_flow | no | `generated 'local'::document_flow` |
 | `carrier_id` | bigint | yes |  |
@@ -774,10 +784,10 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.shipments`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
-| `doc_no` | text | no | `('SHP-'::text \|\| lpad((nextval('seq_shipment_doc_no'::regclass)):...` |
+| `doc_no` | text | no | `('SHP-'::text || lpad((nextval('seq_shipment_doc_no'::regclass)):...` |
 | `warehouse_id` | bigint | no |  |
 | `customer_id` | bigint | no |  |
 | `customer_role` | partner_role | no | `generated 'customer'::partner_role` |
@@ -792,7 +802,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.stock_balances`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `item_id` | bigint | no |  |
 | `location_id` | bigint | no |  |
@@ -804,7 +814,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.stock_reservations`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `shipment_line_id` | bigint | no |  |
 | `item_id` | bigint | no |  |
@@ -819,7 +829,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.uoms`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `code` | text | no |  |
 | `name` | text | no |  |
@@ -830,7 +840,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.user_roles`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
 | `user_id` | bigint | no |  |
@@ -841,7 +851,7 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ### `public.users`
 
 | Column | Type | Null | Default |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | bigint | no | `identity` |
 | `public_id` | uuid | no | `uuidv7()` |
 | `email` | character varying(254) | no |  |
@@ -855,24 +865,22 @@ Generated from the live schema (PostgreSQL 19) after applying `db/schema`. Const
 ## Appendix B: changes vs the earlier WIP schema
 
 Bugs fixed:
-- `trg_locations_propagate_path` was `AFTER UPDATE OF path`: it **never fired**, because `path` is changed by the BEFORE trigger and column-specific triggers ignore that. Subtrees were never rewritten. Now `AFTER UPDATE ... WHEN (path changed AND pg_trigger_depth() = 0)`; the depth guard also stops the per-descendant re-firing.
-- `ux_locations_path_active` and `check_user_roles_warehouse_type()` referenced the dropped `locations.deleted_at`.
-- No code charset check (`text2ltree` failed with an opaque error), no hierarchy rules (a bin could be a root), race between a parent rename and a child insert (now `FOR SHARE` on the parent).
-- Missing FK indexes (`user_roles.role_id/warehouse_id`, `role_permissions.permission_id`, `locations.parent_id/uom`), `role_permissions` PK, `user_roles` PK.
-- `capacity` without a unit and non-positive capacity were allowed.
+
+* `trg_locations_propagate_path` was `AFTER UPDATE OF path`: it **never fired**, because `path` is changed by the BEFORE trigger and column-specific triggers ignore that. Subtrees were never rewritten. Now `AFTER UPDATE ... WHEN (path changed AND pg_trigger_depth() = 0)`; the depth guard also stops the per-descendant re-firing.
+* `ux_locations_path_active` and `check_user_roles_warehouse_type()` referenced the dropped `locations.deleted_at`.
+* No code charset check (`text2ltree` failed with an opaque error), no hierarchy rules (a bin could be a root), race between a parent rename and a child insert (now `FOR SHARE` on the parent).
+* Root warehouse `warehouse_id` self-reference on `INSERT` now backfilled via `sync_root_warehouse_id()` (`trg_locations_sync_root_warehouse`).
+* `reserve_stock()` now validates serial `item_id`, `status = 'in_stock'`, optional `lot_id`, and `locations.warehouse_id` against the shipment's warehouse.
+* Missing FK indexes (`user_roles.role_id/warehouse_id`, `role_permissions.permission_id`, `locations.parent_id/uom`), `role_permissions` PK, `user_roles` PK.
+* `capacity` without a unit and non-positive capacity were allowed.
 
 Design changes:
-- `capacity_units` merged into `uoms` (with `dimension`). `locations.capacity_unit_id` → `uom_id`.
-- Sibling-unique `code` partial indexes replaced by `UNIQUE (path)` (+ index on `parent_id`).
-- `user_has_role` → `user_has_permission`. `check_user_roles_warehouse_type` → generic `check_is_warehouse(col)`.
-- `user_roles`: one `UNIQUE NULLS NOT DISTINCT` instead of two partial indexes; surrogate `id` + `public_id`; `role_id` is now `RESTRICT` (was `CASCADE`) so deleting a role in use fails instead of silently revoking access.
-- ids: `roles`/`permissions` `int` → `bigint`; every `public_id` default `uuidv4()` → `uuidv7()`.
-- New: `ledger` and `audit` schemas, master data, partners, documents, handling units, stock model, views, grants and roles.
+
+* `capacity_units` merged into `uoms` (with `dimension`). `locations.capacity_unit_id` → `uom_id`.
+* Sibling-unique `code` partial indexes replaced by `UNIQUE (path)` (+ index on `parent_id`).
+* `user_has_role` → `user_has_permission`. `check_user_roles_warehouse_type` → generic `check_is_warehouse(col)`.
+* `user_roles`: one `UNIQUE NULLS NOT DISTINCT` instead of two partial indexes; surrogate `id` + `public_id`; `role_id` is now `RESTRICT` (was `CASCADE`) so deleting a role in use fails instead of silently revoking access.
+* ids: `roles`/`permissions` `int` → `bigint`; every `public_id` default `uuidv4()` → `uuidv7()`.
+* New: `ledger` and `audit` schemas, master data, partners, documents, handling units, stock model, views, grants and roles.
 
 Files removed from the old directory: `tables/capacity_units.sql`, `functions/check_user_roles_warehouse_type.sql`, `functions/user_has_role.sql`.
-
-## Verification
-
-Applied to PostgreSQL 19.0 in the dependency order implied by the `atlas:import` directives (checked: complete, acyclic, every file reachable from `main.sql`), then exercised with 178 assertions: location rules and subtree propagation, RBAC, master-data constraints, the full ledger flow (receive, putaway, transfer, pick, ship, reversals, lots, serials, pallets, reservations, inactive locations and evacuation, idempotency, append-only), audit and status events, privileges as `wms_app` and `wms_ro`, balance-vs-ledger reconciliation (0 mismatches), and a concurrency run (800 opposite transfers in two sessions: 0 deadlocks; a control run with naive lock order deadlocks).
-
-**Not run:** Atlas itself (not available in the test environment). On first use run `atlas migrate diff initial --env local` and review the SQL. The constructs most likely to need a manual migration if Atlas can't express them are `CREATE CONSTRAINT TRIGGER`, `GENERATED ... STORED` columns used in composite FKs, and `UNIQUE NULLS NOT DISTINCT`. If you hand-edit a migration, run `atlas migrate hash`.
