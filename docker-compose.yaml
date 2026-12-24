@@ -1,21 +1,40 @@
 services:
   postgres:
     image: postgres:19
-    container_name: wms_hub-postgres
+    container_name: wms-hub-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-wms_hub}
-      POSTGRES_USER: ${POSTGRES_USER:-wms_hub}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wms_hub}
+      POSTGRES_DB: ${POSTGRES_DB:-wms-hub}
+      POSTGRES_USER: ${POSTGRES_USER:-wms-hub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wms-hub}
     ports:
       - '5432:5432'
     volumes:
       - pgdata:/var/lib/postgresql
       - ./db/roles/dev:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-wms_hub} -d ${POSTGRES_DB:-wms_hub}']
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-wms-hub} -d ${POSTGRES_DB:-wms-hub}']
       interval: 5s
       timeout: 5s
       retries: 5
+
+  dbmate:
+    build:
+      context: .
+      dockerfile: docker/postgres-dbmate.Dockerfile
+    image: postgres:19-dbmate
+    entrypoint: ['/usr/local/bin/dbmate']
+    profiles: ['tools']
+    environment:
+      DATABASE_URL: ${MIGRATION_DATABASE_URL}
+      DBMATE_MIGRATIONS_DIR: /work/packages/api/db/migrations
+      DBMATE_SCHEMA_FILE: /work/packages/api/db/schema.sql
+    volumes:
+      - ./packages/api/db:/work/packages/api/db
+    working_dir: /work
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   pgdata:
