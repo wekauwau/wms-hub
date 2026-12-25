@@ -113,6 +113,88 @@ CREATE TYPE public.movement_reason AS ENUM (
 
 
 --
+-- Name: log_row_change(); Type: FUNCTION; Schema: audit; Owner: -
+--
+
+CREATE FUNCTION audit.log_row_change() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  v_pk   text;
+  v_old  jsonb;
+  v_new  jsonb;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    v_new := to_jsonb(NEW);
+    v_pk  := COALESCE(v_new->>'id', '');
+    INSERT INTO audit.change_log (schema_name, table_name, row_pk, operation, old_data, new_data)
+    VALUES (TG_TABLE_SCHEMA, TG_TABLE_NAME, v_pk, TG_OP, NULL, v_new);
+    RETURN NEW;
+  ELSIF TG_OP = 'UPDATE' THEN
+    v_old := to_jsonb(OLD);
+    v_new := to_jsonb(NEW);
+    v_pk  := COALESCE(v_new->>'id', v_old->>'id', '');
+    INSERT INTO audit.change_log (schema_name, table_name, row_pk, operation, old_data, new_data)
+    VALUES (TG_TABLE_SCHEMA, TG_TABLE_NAME, v_pk, TG_OP, v_old, v_new);
+    RETURN NEW;
+  ELSE
+    v_old := to_jsonb(OLD);
+    v_pk  := COALESCE(v_old->>'id', '');
+    INSERT INTO audit.change_log (schema_name, table_name, row_pk, operation, old_data, new_data)
+    VALUES (TG_TABLE_SCHEMA, TG_TABLE_NAME, v_pk, TG_OP, v_old, NULL);
+    RETURN OLD;
+  END IF;
+END;
+$$;
+
+
+--
+-- Name: record_receipt_status_event(); Type: FUNCTION; Schema: ledger; Owner: -
+--
+
+CREATE FUNCTION ledger.record_receipt_status_event() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO ledger.document_status_events (doc_type, doc_id, from_status, to_status)
+    VALUES ('receipt', NEW.id, NULL, NEW.status);
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    INSERT INTO ledger.document_status_events (doc_type, doc_id, from_status, to_status)
+    VALUES ('receipt', NEW.id, OLD.status, NEW.status);
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: record_shipment_status_event(); Type: FUNCTION; Schema: ledger; Owner: -
+--
+
+CREATE FUNCTION ledger.record_shipment_status_event() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO ledger.document_status_events (doc_type, doc_id, from_status, to_status)
+    VALUES ('shipment', NEW.id, NULL, NEW.status);
+    RETURN NEW;
+  END IF;
+
+  IF NEW.status IS DISTINCT FROM OLD.status THEN
+    INSERT INTO ledger.document_status_events (doc_type, doc_id, from_status, to_status)
+    VALUES ('shipment', NEW.id, OLD.status, NEW.status);
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: check_document_warehouse(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -165,6 +247,30 @@ BEGIN
       RAISE EXCEPTION 'handling_units.location_id % does not belong to warehouse %', NEW.location_id, NEW.warehouse_id
         USING ERRCODE = 'check_violation';
     END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: check_stock_balance_location(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.check_stock_balance_location() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  v_wh_id bigint;
+BEGIN
+  SELECT warehouse_id INTO v_wh_id
+    FROM public.locations
+   WHERE id = NEW.location_id;
+
+  IF v_wh_id IS DISTINCT FROM NEW.warehouse_id THEN
+    RAISE EXCEPTION 'stock_balances.location_id % does not belong to warehouse %', NEW.location_id, NEW.warehouse_id
+      USING ERRCODE = 'check_violation';
   END IF;
 
   RETURN NEW;
@@ -380,6 +486,72 @@ $$;
 
 
 --
+-- Name: reserve_stock(bigint, bigint, numeric, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.reserve_stock(p_stock_balance_id bigint, p_shipment_line_id bigint, p_qty numeric, p_actor_id bigint DEFAULT NULL::bigint) RETURNS bigint
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  v_balance        public.stock_balances%ROWTYPE;
+  v_reservation_id bigint;
+BEGIN
+  IF p_qty IS NULL OR p_qty <= 0 THEN
+    RAISE EXCEPTION 'reservation qty must be positive'
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  SELECT *
+    INTO v_balance
+    FROM public.stock_balances
+   WHERE id = p_stock_balance_id
+     FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'stock_balance % does not exist', p_stock_balance_id
+      USING ERRCODE = 'foreign_key_violation';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.shipment_lines WHERE id = p_shipment_line_id) THEN
+    RAISE EXCEPTION 'shipment_line % does not exist', p_shipment_line_id
+      USING ERRCODE = 'foreign_key_violation';
+  END IF;
+
+  -- Tightened availability check: cannot reserve more than unreserved on-hand stock
+  IF (v_balance.on_hand_qty - v_balance.reserved_qty) < p_qty THEN
+    RAISE EXCEPTION 'insufficient available stock on balance %: available %, requested %',
+      p_stock_balance_id,
+      (v_balance.on_hand_qty - v_balance.reserved_qty),
+      p_qty
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  UPDATE public.stock_balances
+     SET reserved_qty = reserved_qty + p_qty
+   WHERE id = p_stock_balance_id;
+
+  INSERT INTO public.stock_reservations (
+    stock_balance_id,
+    shipment_line_id,
+    reserved_qty,
+    status,
+    created_by
+  )
+  VALUES (
+    p_stock_balance_id,
+    p_shipment_line_id,
+    p_qty,
+    'active',
+    p_actor_id
+  )
+  RETURNING id INTO v_reservation_id;
+
+  RETURN v_reservation_id;
+END;
+$$;
+
+
+--
 -- Name: set_location_path(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -550,6 +722,109 @@ $$;
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
+
+--
+-- Name: change_log; Type: TABLE; Schema: audit; Owner: -
+--
+
+CREATE TABLE audit.change_log (
+    id bigint NOT NULL,
+    schema_name text NOT NULL,
+    table_name text NOT NULL,
+    row_pk text NOT NULL,
+    operation text NOT NULL,
+    old_data jsonb,
+    new_data jsonb,
+    actor_id bigint,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_audit_change_log_op CHECK ((operation = ANY (ARRAY['INSERT'::text, 'UPDATE'::text, 'DELETE'::text])))
+);
+
+
+--
+-- Name: change_log_id_seq; Type: SEQUENCE; Schema: audit; Owner: -
+--
+
+ALTER TABLE audit.change_log ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME audit.change_log_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: document_status_events; Type: TABLE; Schema: ledger; Owner: -
+--
+
+CREATE TABLE ledger.document_status_events (
+    id bigint NOT NULL,
+    doc_type text NOT NULL,
+    doc_id bigint NOT NULL,
+    from_status text,
+    to_status text NOT NULL,
+    changed_by bigint,
+    reason text,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_doc_status_events_doc_type CHECK ((doc_type = ANY (ARRAY['receipt'::text, 'shipment'::text])))
+);
+
+
+--
+-- Name: document_status_events_id_seq; Type: SEQUENCE; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ledger.document_status_events ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME ledger.document_status_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: stock_movements; Type: TABLE; Schema: ledger; Owner: -
+--
+
+CREATE TABLE ledger.stock_movements (
+    id bigint NOT NULL,
+    public_id uuid DEFAULT uuidv7() NOT NULL,
+    warehouse_id bigint NOT NULL,
+    item_id bigint NOT NULL,
+    lot_id bigint,
+    serial_id bigint,
+    handling_unit_id bigint,
+    from_location_id bigint,
+    to_location_id bigint,
+    qty numeric(18,4) NOT NULL,
+    movement_type text NOT NULL,
+    ref_doc_type text,
+    ref_doc_id bigint,
+    actor_id bigint,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_stock_movements_locations CHECK ((((movement_type = 'receive'::text) AND (from_location_id IS NULL) AND (to_location_id IS NOT NULL)) OR ((movement_type = 'ship'::text) AND (from_location_id IS NOT NULL) AND (to_location_id IS NULL)) OR ((movement_type = ANY (ARRAY['putaway'::text, 'transfer'::text, 'pick'::text, 'return'::text])) AND (from_location_id IS NOT NULL) AND (to_location_id IS NOT NULL) AND (from_location_id <> to_location_id)) OR ((movement_type = 'adjust'::text) AND ((from_location_id IS NOT NULL) OR (to_location_id IS NOT NULL))))),
+    CONSTRAINT ck_stock_movements_qty_positive CHECK ((qty > (0)::numeric)),
+    CONSTRAINT ck_stock_movements_type CHECK ((movement_type = ANY (ARRAY['receive'::text, 'putaway'::text, 'transfer'::text, 'pick'::text, 'ship'::text, 'adjust'::text, 'return'::text])))
+);
+
+
+--
+-- Name: stock_movements_id_seq; Type: SEQUENCE; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ledger.stock_movements ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME ledger.stock_movements_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
 
 --
 -- Name: handling_units; Type: TABLE; Schema: public; Owner: -
@@ -1169,6 +1444,74 @@ ALTER TABLE public.shipments ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
 
 
 --
+-- Name: stock_balances; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.stock_balances (
+    id bigint NOT NULL,
+    public_id uuid DEFAULT uuidv7() NOT NULL,
+    warehouse_id bigint NOT NULL,
+    location_id bigint NOT NULL,
+    item_id bigint NOT NULL,
+    lot_id bigint,
+    handling_unit_id bigint,
+    on_hand_qty numeric(18,4) DEFAULT 0 NOT NULL,
+    reserved_qty numeric(18,4) DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_stock_balances_on_hand_non_negative CHECK ((on_hand_qty >= (0)::numeric)),
+    CONSTRAINT ck_stock_balances_reserved_lte_on_hand CHECK ((reserved_qty <= on_hand_qty)),
+    CONSTRAINT ck_stock_balances_reserved_non_negative CHECK ((reserved_qty >= (0)::numeric))
+);
+
+
+--
+-- Name: stock_balances_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.stock_balances ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.stock_balances_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: stock_reservations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.stock_reservations (
+    id bigint NOT NULL,
+    public_id uuid DEFAULT uuidv7() NOT NULL,
+    stock_balance_id bigint NOT NULL,
+    shipment_line_id bigint NOT NULL,
+    reserved_qty numeric(18,4) NOT NULL,
+    status text DEFAULT 'active'::text NOT NULL,
+    created_by bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_stock_reservations_qty_positive CHECK ((reserved_qty > (0)::numeric)),
+    CONSTRAINT ck_stock_reservations_status CHECK ((status = ANY (ARRAY['active'::text, 'released'::text, 'consumed'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: stock_reservations_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.stock_reservations ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.stock_reservations_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: uoms; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1255,6 +1598,103 @@ ALTER TABLE public.users ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
     NO MAXVALUE
     CACHE 1
 );
+
+
+--
+-- Name: v_available_stock; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.v_available_stock AS
+ SELECT sb.id,
+    sb.public_id,
+    sb.warehouse_id,
+    wh.code AS warehouse_code,
+    sb.location_id,
+    loc.code AS location_code,
+    loc.path AS location_path,
+    sb.item_id,
+    it.sku,
+    it.name AS item_name,
+    it.tracking_mode,
+    sb.lot_id,
+    l.lot_code,
+    l.expires_at,
+    sb.handling_unit_id,
+    hu.code AS handling_unit_code,
+    sb.on_hand_qty,
+    sb.reserved_qty,
+    sb.updated_at,
+    (sb.on_hand_qty - sb.reserved_qty) AS available_qty
+   FROM (((((public.stock_balances sb
+     JOIN public.locations wh ON ((sb.warehouse_id = wh.id)))
+     JOIN public.locations loc ON ((sb.location_id = loc.id)))
+     JOIN public.items it ON ((sb.item_id = it.id)))
+     LEFT JOIN public.lots l ON ((sb.lot_id = l.id)))
+     LEFT JOIN public.handling_units hu ON ((sb.handling_unit_id = hu.id)));
+
+
+--
+-- Name: v_open_documents; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.v_open_documents AS
+ SELECT 'receipt'::text AS doc_type,
+    r.id,
+    r.public_id,
+    r.doc_no,
+    r.warehouse_id,
+    r.partner_id,
+    r.flow,
+    r.status,
+    r.created_at,
+    r.updated_at
+   FROM public.receipts r
+  WHERE (r.status <> ALL (ARRAY['completed'::text, 'cancelled'::text]))
+UNION ALL
+ SELECT 'shipment'::text AS doc_type,
+    s.id,
+    s.public_id,
+    s.doc_no,
+    s.warehouse_id,
+    s.partner_id,
+    s.flow,
+    s.status,
+    s.created_at,
+    s.updated_at
+   FROM public.shipments s
+  WHERE (s.status <> ALL (ARRAY['shipped'::text, 'cancelled'::text]));
+
+
+--
+-- Name: change_log change_log_pkey; Type: CONSTRAINT; Schema: audit; Owner: -
+--
+
+ALTER TABLE ONLY audit.change_log
+    ADD CONSTRAINT change_log_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: document_status_events document_status_events_pkey; Type: CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.document_status_events
+    ADD CONSTRAINT document_status_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: stock_movements stock_movements_pkey; Type: CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT stock_movements_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: stock_movements stock_movements_public_id_key; Type: CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT stock_movements_public_id_key UNIQUE (public_id);
 
 
 --
@@ -1546,6 +1986,38 @@ ALTER TABLE ONLY public.shipments
 
 
 --
+-- Name: stock_balances stock_balances_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_balances
+    ADD CONSTRAINT stock_balances_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: stock_balances stock_balances_public_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_balances
+    ADD CONSTRAINT stock_balances_public_id_key UNIQUE (public_id);
+
+
+--
+-- Name: stock_reservations stock_reservations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_reservations
+    ADD CONSTRAINT stock_reservations_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: stock_reservations stock_reservations_public_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_reservations
+    ADD CONSTRAINT stock_reservations_public_id_key UNIQUE (public_id);
+
+
+--
 -- Name: uoms uoms_code_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1738,6 +2210,41 @@ ALTER TABLE ONLY public.user_roles
 
 
 --
+-- Name: ix_audit_change_log_table_time; Type: INDEX; Schema: audit; Owner: -
+--
+
+CREATE INDEX ix_audit_change_log_table_time ON audit.change_log USING btree (schema_name, table_name, occurred_at DESC);
+
+
+--
+-- Name: ix_ledger_doc_status_events_doc; Type: INDEX; Schema: ledger; Owner: -
+--
+
+CREATE INDEX ix_ledger_doc_status_events_doc ON ledger.document_status_events USING btree (doc_type, doc_id, occurred_at DESC);
+
+
+--
+-- Name: ix_ledger_stock_movements_item_time; Type: INDEX; Schema: ledger; Owner: -
+--
+
+CREATE INDEX ix_ledger_stock_movements_item_time ON ledger.stock_movements USING btree (item_id, occurred_at DESC);
+
+
+--
+-- Name: ix_ledger_stock_movements_ref_doc; Type: INDEX; Schema: ledger; Owner: -
+--
+
+CREATE INDEX ix_ledger_stock_movements_ref_doc ON ledger.stock_movements USING btree (ref_doc_type, ref_doc_id) WHERE ((ref_doc_type IS NOT NULL) AND (ref_doc_id IS NOT NULL));
+
+
+--
+-- Name: ix_ledger_stock_movements_warehouse_time; Type: INDEX; Schema: ledger; Owner: -
+--
+
+CREATE INDEX ix_ledger_stock_movements_warehouse_time ON ledger.stock_movements USING btree (warehouse_id, occurred_at DESC);
+
+
+--
 -- Name: ix_handling_units_location_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1871,6 +2378,34 @@ CREATE INDEX ix_shipments_warehouse_status ON public.shipments USING btree (ware
 
 
 --
+-- Name: ix_stock_balances_item_warehouse; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_stock_balances_item_warehouse ON public.stock_balances USING btree (item_id, warehouse_id);
+
+
+--
+-- Name: ix_stock_balances_location_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_stock_balances_location_id ON public.stock_balances USING btree (location_id);
+
+
+--
+-- Name: ix_stock_reservations_balance_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_stock_reservations_balance_active ON public.stock_reservations USING btree (stock_balance_id) WHERE (status = 'active'::text);
+
+
+--
+-- Name: ix_stock_reservations_shipment_line; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_stock_reservations_shipment_line ON public.stock_reservations USING btree (shipment_line_id);
+
+
+--
 -- Name: ix_user_roles_role_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1899,10 +2434,38 @@ CREATE UNIQUE INDEX ux_locations_path ON public.locations USING btree (path);
 
 
 --
+-- Name: ux_stock_balances_bucket; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX ux_stock_balances_bucket ON public.stock_balances USING btree (warehouse_id, location_id, item_id, COALESCE(lot_id, (0)::bigint), COALESCE(handling_unit_id, (0)::bigint));
+
+
+--
 -- Name: ux_users_email_active; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX ux_users_email_active ON public.users USING btree (email) WHERE (deleted_at IS NULL);
+
+
+--
+-- Name: receipts trg_audit_receipts; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_receipts AFTER INSERT OR DELETE OR UPDATE ON public.receipts FOR EACH ROW EXECUTE FUNCTION audit.log_row_change();
+
+
+--
+-- Name: shipments trg_audit_shipments; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_shipments AFTER INSERT OR DELETE OR UPDATE ON public.shipments FOR EACH ROW EXECUTE FUNCTION audit.log_row_change();
+
+
+--
+-- Name: stock_reservations trg_audit_stock_reservations; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_stock_reservations AFTER INSERT OR DELETE OR UPDATE ON public.stock_reservations FOR EACH ROW EXECUTE FUNCTION audit.log_row_change();
 
 
 --
@@ -2032,6 +2595,13 @@ CREATE TRIGGER trg_receipts_check_warehouse BEFORE INSERT OR UPDATE OF warehouse
 
 
 --
+-- Name: receipts trg_receipts_record_status_event; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_receipts_record_status_event AFTER INSERT OR UPDATE OF status ON public.receipts FOR EACH ROW EXECUTE FUNCTION ledger.record_receipt_status_event();
+
+
+--
 -- Name: receipts trg_receipts_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -2081,10 +2651,38 @@ CREATE TRIGGER trg_shipments_check_warehouse BEFORE INSERT OR UPDATE OF warehous
 
 
 --
+-- Name: shipments trg_shipments_record_status_event; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_shipments_record_status_event AFTER INSERT OR UPDATE OF status ON public.shipments FOR EACH ROW EXECUTE FUNCTION ledger.record_shipment_status_event();
+
+
+--
 -- Name: shipments trg_shipments_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER trg_shipments_set_updated_at BEFORE UPDATE ON public.shipments FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: stock_balances trg_stock_balances_check_location; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_stock_balances_check_location BEFORE INSERT OR UPDATE OF warehouse_id, location_id ON public.stock_balances FOR EACH ROW EXECUTE FUNCTION public.check_stock_balance_location();
+
+
+--
+-- Name: stock_balances trg_stock_balances_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_stock_balances_set_updated_at BEFORE UPDATE ON public.stock_balances FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: stock_reservations trg_stock_reservations_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_stock_reservations_set_updated_at BEFORE UPDATE ON public.stock_reservations FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 
 --
@@ -2106,6 +2704,78 @@ CREATE TRIGGER trg_user_roles_check_warehouse BEFORE INSERT OR UPDATE OF warehou
 --
 
 CREATE TRIGGER trg_users_set_updated_at BEFORE UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: document_status_events document_status_events_changed_by_fkey; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.document_status_events
+    ADD CONSTRAINT document_status_events_changed_by_fkey FOREIGN KEY (changed_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: stock_movements fk_stock_movements_hu_warehouse; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT fk_stock_movements_hu_warehouse FOREIGN KEY (handling_unit_id, warehouse_id) REFERENCES public.handling_units(id, warehouse_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_movements fk_stock_movements_lot_item; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT fk_stock_movements_lot_item FOREIGN KEY (lot_id, item_id) REFERENCES public.lots(id, item_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_movements fk_stock_movements_serial_item; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT fk_stock_movements_serial_item FOREIGN KEY (serial_id, item_id) REFERENCES public.item_serials(id, item_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_movements stock_movements_actor_id_fkey; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT stock_movements_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: stock_movements stock_movements_from_location_id_fkey; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT stock_movements_from_location_id_fkey FOREIGN KEY (from_location_id) REFERENCES public.locations(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_movements stock_movements_item_id_fkey; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT stock_movements_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.items(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_movements stock_movements_to_location_id_fkey; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT stock_movements_to_location_id_fkey FOREIGN KEY (to_location_id) REFERENCES public.locations(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_movements stock_movements_warehouse_id_fkey; Type: FK CONSTRAINT; Schema: ledger; Owner: -
+--
+
+ALTER TABLE ONLY ledger.stock_movements
+    ADD CONSTRAINT stock_movements_warehouse_id_fkey FOREIGN KEY (warehouse_id) REFERENCES public.locations(id) ON DELETE RESTRICT;
 
 
 --
@@ -2234,6 +2904,22 @@ ALTER TABLE ONLY public.shipment_local
 
 ALTER TABLE ONLY public.shipments
     ADD CONSTRAINT fk_shipments_partner_role FOREIGN KEY (partner_id, partner_role) REFERENCES public.partner_roles(partner_id, role) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_balances fk_stock_balances_hu_warehouse; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_balances
+    ADD CONSTRAINT fk_stock_balances_hu_warehouse FOREIGN KEY (handling_unit_id, warehouse_id) REFERENCES public.handling_units(id, warehouse_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_balances fk_stock_balances_lot_item; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_balances
+    ADD CONSTRAINT fk_stock_balances_lot_item FOREIGN KEY (lot_id, item_id) REFERENCES public.lots(id, item_id) ON DELETE RESTRICT;
 
 
 --
@@ -2421,6 +3107,54 @@ ALTER TABLE ONLY public.shipments
 
 
 --
+-- Name: stock_balances stock_balances_item_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_balances
+    ADD CONSTRAINT stock_balances_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.items(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_balances stock_balances_location_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_balances
+    ADD CONSTRAINT stock_balances_location_id_fkey FOREIGN KEY (location_id) REFERENCES public.locations(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_balances stock_balances_warehouse_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_balances
+    ADD CONSTRAINT stock_balances_warehouse_id_fkey FOREIGN KEY (warehouse_id) REFERENCES public.locations(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: stock_reservations stock_reservations_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_reservations
+    ADD CONSTRAINT stock_reservations_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: stock_reservations stock_reservations_shipment_line_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_reservations
+    ADD CONSTRAINT stock_reservations_shipment_line_id_fkey FOREIGN KEY (shipment_line_id) REFERENCES public.shipment_lines(id) ON DELETE CASCADE;
+
+
+--
+-- Name: stock_reservations stock_reservations_stock_balance_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stock_reservations
+    ADD CONSTRAINT stock_reservations_stock_balance_id_fkey FOREIGN KEY (stock_balance_id) REFERENCES public.stock_balances(id) ON DELETE RESTRICT;
+
+
+--
 -- Name: user_roles user_roles_role_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2460,4 +3194,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261224210108'),
     ('20261225191010'),
     ('20261225192335'),
-    ('20261225194324');
+    ('20261225194324'),
+    ('20261225195356');
