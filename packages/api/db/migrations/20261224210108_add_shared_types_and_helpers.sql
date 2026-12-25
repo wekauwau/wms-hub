@@ -1,6 +1,8 @@
--- squawk-ignore-file ban-drop-function,ban-drop-type,require-lock-timeout,require-statement-timeout
+-- squawk-ignore-file ban-drop-function,ban-drop-type
 
 -- migrate:up
+SET lock_timeout = '1s';
+SET statement_timeout = '5s';
 
 -- Shared domain enums
 DO $$

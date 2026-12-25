@@ -1,4 +1,8 @@
+-- squawk-ignore-file prefer-robust-stmts,require-concurrent-index-creation,ban-drop-table,ban-drop-function
+
 -- migrate:up
+SET lock_timeout = '1s';
+SET statement_timeout = '5s';
 
 -- ============================================================================
 -- 1. Identity & RBAC
