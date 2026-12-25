@@ -12,6 +12,7 @@
     "sqlfluff": "sqlfluff lint db packages/api/db",
     "sqlfluff:fix": "sqlfluff fix db packages/api/db",
     "db:bootstrap": "bash scripts/db-bootstrap.sh",
+    "db:reset": "bash scripts/db-reset.sh",
     "db:up": "docker compose --profile tools run --rm dbmate up",
     "db:dump": "docker compose --profile tools run --rm dbmate dump",
     "db:lint": "squawk packages/api/db/migrations",
