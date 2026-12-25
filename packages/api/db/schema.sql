@@ -113,6 +113,30 @@ CREATE TYPE public.movement_reason AS ENUM (
 
 
 --
+-- Name: check_document_warehouse(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.check_document_warehouse() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  v_type public.location_type;
+BEGIN
+  SELECT type INTO v_type
+    FROM public.locations
+   WHERE id = NEW.warehouse_id;
+
+  IF v_type IS DISTINCT FROM 'warehouse'::public.location_type THEN
+    RAISE EXCEPTION '%.warehouse_id % must reference a warehouse location', TG_TABLE_NAME, NEW.warehouse_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: check_handling_unit_warehouse(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -798,6 +822,154 @@ ALTER TABLE public.permissions ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY 
 
 
 --
+-- Name: receipt_containers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.receipt_containers (
+    id bigint NOT NULL,
+    receipt_id bigint NOT NULL,
+    container_no text NOT NULL,
+    container_type text NOT NULL,
+    seal_no text,
+    free_time_until date,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_receipt_containers_no CHECK (public.is_valid_container_no(container_no))
+);
+
+
+--
+-- Name: receipt_containers_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.receipt_containers ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.receipt_containers_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: receipt_international; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.receipt_international (
+    receipt_id bigint NOT NULL,
+    flow text DEFAULT 'international'::text NOT NULL,
+    carrier_id bigint,
+    carrier_role text DEFAULT 'carrier'::text,
+    bl_no text,
+    vessel_voyage text,
+    port_of_loading text,
+    port_of_discharge text,
+    etd_at timestamp with time zone,
+    eta_at timestamp with time zone,
+    customs_doc_no text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_receipt_international_carrier_role CHECK ((((carrier_id IS NULL) AND (carrier_role IS NULL)) OR ((carrier_id IS NOT NULL) AND (carrier_role = 'carrier'::text)))),
+    CONSTRAINT ck_receipt_international_flow CHECK ((flow = 'international'::text))
+);
+
+
+--
+-- Name: receipt_lines; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.receipt_lines (
+    id bigint NOT NULL,
+    receipt_id bigint NOT NULL,
+    line_no integer NOT NULL,
+    item_id bigint NOT NULL,
+    lot_id bigint,
+    container_id bigint,
+    expected_qty numeric(18,4) NOT NULL,
+    received_qty numeric(18,4) DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_receipt_lines_expected_qty_positive CHECK ((expected_qty > (0)::numeric)),
+    CONSTRAINT ck_receipt_lines_line_no_positive CHECK ((line_no > 0)),
+    CONSTRAINT ck_receipt_lines_received_qty_non_negative CHECK ((received_qty >= (0)::numeric))
+);
+
+
+--
+-- Name: receipt_lines_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.receipt_lines ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.receipt_lines_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: receipt_local; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.receipt_local (
+    receipt_id bigint NOT NULL,
+    flow text DEFAULT 'local'::text NOT NULL,
+    carrier_id bigint,
+    carrier_role text DEFAULT 'carrier'::text,
+    truck_plate text,
+    driver_name text,
+    delivery_note_no text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_receipt_local_carrier_role CHECK ((((carrier_id IS NULL) AND (carrier_role IS NULL)) OR ((carrier_id IS NOT NULL) AND (carrier_role = 'carrier'::text)))),
+    CONSTRAINT ck_receipt_local_flow CHECK ((flow = 'local'::text))
+);
+
+
+--
+-- Name: receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.receipts (
+    id bigint NOT NULL,
+    public_id uuid DEFAULT uuidv7() NOT NULL,
+    doc_no text NOT NULL,
+    external_ref text,
+    warehouse_id bigint NOT NULL,
+    partner_id bigint NOT NULL,
+    partner_role text DEFAULT 'supplier'::text NOT NULL,
+    flow text NOT NULL,
+    status text DEFAULT 'expected'::text NOT NULL,
+    expected_at timestamp with time zone,
+    arrived_at timestamp with time zone,
+    completed_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_receipts_doc_no_format CHECK ((doc_no ~ '^RCV-[A-Z0-9_-]+$'::text)),
+    CONSTRAINT ck_receipts_flow CHECK ((flow = ANY (ARRAY['local'::text, 'international'::text]))),
+    CONSTRAINT ck_receipts_partner_role CHECK ((partner_role = 'supplier'::text)),
+    CONSTRAINT ck_receipts_status CHECK ((status = ANY (ARRAY['expected'::text, 'in_transit'::text, 'arrived'::text, 'receiving'::text, 'completed'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: receipts_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.receipts ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.receipts_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: role_permissions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -842,6 +1014,157 @@ ALTER TABLE public.roles ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
 
 CREATE TABLE public.schema_migrations (
     version character varying NOT NULL
+);
+
+
+--
+-- Name: shipment_containers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.shipment_containers (
+    id bigint NOT NULL,
+    shipment_id bigint NOT NULL,
+    container_no text NOT NULL,
+    container_type text NOT NULL,
+    seal_no text,
+    free_time_until date,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_shipment_containers_no CHECK (public.is_valid_container_no(container_no))
+);
+
+
+--
+-- Name: shipment_containers_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.shipment_containers ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.shipment_containers_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: shipment_international; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.shipment_international (
+    shipment_id bigint NOT NULL,
+    flow text DEFAULT 'international'::text NOT NULL,
+    carrier_id bigint,
+    carrier_role text DEFAULT 'carrier'::text,
+    bl_no text,
+    vessel_voyage text,
+    port_of_loading text,
+    port_of_discharge text,
+    etd_at timestamp with time zone,
+    eta_at timestamp with time zone,
+    customs_doc_no text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_shipment_international_carrier_role CHECK ((((carrier_id IS NULL) AND (carrier_role IS NULL)) OR ((carrier_id IS NOT NULL) AND (carrier_role = 'carrier'::text)))),
+    CONSTRAINT ck_shipment_international_flow CHECK ((flow = 'international'::text))
+);
+
+
+--
+-- Name: shipment_lines; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.shipment_lines (
+    id bigint NOT NULL,
+    shipment_id bigint NOT NULL,
+    line_no integer NOT NULL,
+    item_id bigint NOT NULL,
+    lot_id bigint,
+    container_id bigint,
+    ordered_qty numeric(18,4) NOT NULL,
+    picked_qty numeric(18,4) DEFAULT 0 NOT NULL,
+    shipped_qty numeric(18,4) DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_picked_qty CHECK ((picked_qty <= ordered_qty)),
+    CONSTRAINT ck_shipment_lines_line_no_positive CHECK ((line_no > 0)),
+    CONSTRAINT ck_shipment_lines_ordered_qty_positive CHECK ((ordered_qty > (0)::numeric)),
+    CONSTRAINT ck_shipment_lines_picked_qty_non_negative CHECK ((picked_qty >= (0)::numeric)),
+    CONSTRAINT ck_shipment_lines_shipped_qty_non_negative CHECK ((shipped_qty >= (0)::numeric)),
+    CONSTRAINT ck_shipped_qty CHECK ((shipped_qty <= picked_qty))
+);
+
+
+--
+-- Name: shipment_lines_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.shipment_lines ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.shipment_lines_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: shipment_local; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.shipment_local (
+    shipment_id bigint NOT NULL,
+    flow text DEFAULT 'local'::text NOT NULL,
+    carrier_id bigint,
+    carrier_role text DEFAULT 'carrier'::text,
+    truck_plate text,
+    driver_name text,
+    delivery_note_no text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_shipment_local_carrier_role CHECK ((((carrier_id IS NULL) AND (carrier_role IS NULL)) OR ((carrier_id IS NOT NULL) AND (carrier_role = 'carrier'::text)))),
+    CONSTRAINT ck_shipment_local_flow CHECK ((flow = 'local'::text))
+);
+
+
+--
+-- Name: shipments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.shipments (
+    id bigint NOT NULL,
+    public_id uuid DEFAULT uuidv7() NOT NULL,
+    doc_no text NOT NULL,
+    external_ref text,
+    warehouse_id bigint NOT NULL,
+    partner_id bigint NOT NULL,
+    partner_role text DEFAULT 'customer'::text NOT NULL,
+    flow text NOT NULL,
+    status text DEFAULT 'draft'::text NOT NULL,
+    planned_at timestamp with time zone,
+    shipped_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_shipments_doc_no_format CHECK ((doc_no ~ '^SHP-[A-Z0-9_-]+$'::text)),
+    CONSTRAINT ck_shipments_flow CHECK ((flow = ANY (ARRAY['local'::text, 'international'::text]))),
+    CONSTRAINT ck_shipments_partner_role CHECK ((partner_role = 'customer'::text)),
+    CONSTRAINT ck_shipments_status CHECK ((status = ANY (ARRAY['draft'::text, 'confirmed'::text, 'picking'::text, 'staged'::text, 'shipped'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: shipments_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.shipments ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.shipments_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
 );
 
 
@@ -1087,6 +1410,62 @@ ALTER TABLE ONLY public.role_permissions
 
 
 --
+-- Name: receipt_containers receipt_containers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_containers
+    ADD CONSTRAINT receipt_containers_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: receipt_international receipt_international_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_international
+    ADD CONSTRAINT receipt_international_pkey PRIMARY KEY (receipt_id);
+
+
+--
+-- Name: receipt_lines receipt_lines_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_lines
+    ADD CONSTRAINT receipt_lines_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: receipt_local receipt_local_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_local
+    ADD CONSTRAINT receipt_local_pkey PRIMARY KEY (receipt_id);
+
+
+--
+-- Name: receipts receipts_doc_no_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipts
+    ADD CONSTRAINT receipts_doc_no_key UNIQUE (doc_no);
+
+
+--
+-- Name: receipts receipts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipts
+    ADD CONSTRAINT receipts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: receipts receipts_public_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipts
+    ADD CONSTRAINT receipts_public_id_key UNIQUE (public_id);
+
+
+--
 -- Name: roles roles_code_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1108,6 +1487,62 @@ ALTER TABLE ONLY public.roles
 
 ALTER TABLE ONLY public.schema_migrations
     ADD CONSTRAINT schema_migrations_pkey PRIMARY KEY (version);
+
+
+--
+-- Name: shipment_containers shipment_containers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_containers
+    ADD CONSTRAINT shipment_containers_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: shipment_international shipment_international_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_international
+    ADD CONSTRAINT shipment_international_pkey PRIMARY KEY (shipment_id);
+
+
+--
+-- Name: shipment_lines shipment_lines_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_lines
+    ADD CONSTRAINT shipment_lines_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: shipment_local shipment_local_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_local
+    ADD CONSTRAINT shipment_local_pkey PRIMARY KEY (shipment_id);
+
+
+--
+-- Name: shipments shipments_doc_no_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipments
+    ADD CONSTRAINT shipments_doc_no_key UNIQUE (doc_no);
+
+
+--
+-- Name: shipments shipments_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipments
+    ADD CONSTRAINT shipments_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: shipments shipments_public_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipments
+    ADD CONSTRAINT shipments_public_id_key UNIQUE (public_id);
 
 
 --
@@ -1215,6 +1650,86 @@ ALTER TABLE ONLY public.lots
 
 
 --
+-- Name: receipt_containers ux_receipt_containers_id_receipt; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_containers
+    ADD CONSTRAINT ux_receipt_containers_id_receipt UNIQUE (id, receipt_id);
+
+
+--
+-- Name: receipt_containers ux_receipt_containers_receipt_no; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_containers
+    ADD CONSTRAINT ux_receipt_containers_receipt_no UNIQUE (receipt_id, container_no);
+
+
+--
+-- Name: receipt_lines ux_receipt_lines_receipt_line_no; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_lines
+    ADD CONSTRAINT ux_receipt_lines_receipt_line_no UNIQUE (receipt_id, line_no);
+
+
+--
+-- Name: receipts ux_receipts_id_flow; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipts
+    ADD CONSTRAINT ux_receipts_id_flow UNIQUE (id, flow);
+
+
+--
+-- Name: receipts ux_receipts_id_warehouse; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipts
+    ADD CONSTRAINT ux_receipts_id_warehouse UNIQUE (id, warehouse_id);
+
+
+--
+-- Name: shipment_containers ux_shipment_containers_id_shipment; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_containers
+    ADD CONSTRAINT ux_shipment_containers_id_shipment UNIQUE (id, shipment_id);
+
+
+--
+-- Name: shipment_containers ux_shipment_containers_shipment_no; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_containers
+    ADD CONSTRAINT ux_shipment_containers_shipment_no UNIQUE (shipment_id, container_no);
+
+
+--
+-- Name: shipment_lines ux_shipment_lines_shipment_line_no; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_lines
+    ADD CONSTRAINT ux_shipment_lines_shipment_line_no UNIQUE (shipment_id, line_no);
+
+
+--
+-- Name: shipments ux_shipments_id_flow; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipments
+    ADD CONSTRAINT ux_shipments_id_flow UNIQUE (id, flow);
+
+
+--
+-- Name: shipments ux_shipments_id_warehouse; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipments
+    ADD CONSTRAINT ux_shipments_id_warehouse UNIQUE (id, warehouse_id);
+
+
+--
 -- Name: user_roles ux_user_roles_grant; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1293,10 +1808,66 @@ CREATE INDEX ix_locations_warehouse_id ON public.locations USING btree (warehous
 
 
 --
+-- Name: ix_receipt_lines_container_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_receipt_lines_container_id ON public.receipt_lines USING btree (container_id) WHERE (container_id IS NOT NULL);
+
+
+--
+-- Name: ix_receipt_lines_item_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_receipt_lines_item_id ON public.receipt_lines USING btree (item_id);
+
+
+--
+-- Name: ix_receipts_partner_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_receipts_partner_id ON public.receipts USING btree (partner_id);
+
+
+--
+-- Name: ix_receipts_warehouse_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_receipts_warehouse_status ON public.receipts USING btree (warehouse_id, status);
+
+
+--
 -- Name: ix_role_permissions_permission_id; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX ix_role_permissions_permission_id ON public.role_permissions USING btree (permission_id);
+
+
+--
+-- Name: ix_shipment_lines_container_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_shipment_lines_container_id ON public.shipment_lines USING btree (container_id) WHERE (container_id IS NOT NULL);
+
+
+--
+-- Name: ix_shipment_lines_item_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_shipment_lines_item_id ON public.shipment_lines USING btree (item_id);
+
+
+--
+-- Name: ix_shipments_partner_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_shipments_partner_id ON public.shipments USING btree (partner_id);
+
+
+--
+-- Name: ix_shipments_warehouse_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_shipments_warehouse_status ON public.shipments USING btree (warehouse_id, status);
 
 
 --
@@ -1426,10 +1997,94 @@ CREATE TRIGGER trg_partners_set_updated_at BEFORE UPDATE ON public.partners FOR 
 
 
 --
+-- Name: receipt_containers trg_receipt_containers_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_receipt_containers_set_updated_at BEFORE UPDATE ON public.receipt_containers FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: receipt_international trg_receipt_international_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_receipt_international_set_updated_at BEFORE UPDATE ON public.receipt_international FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: receipt_lines trg_receipt_lines_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_receipt_lines_set_updated_at BEFORE UPDATE ON public.receipt_lines FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: receipt_local trg_receipt_local_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_receipt_local_set_updated_at BEFORE UPDATE ON public.receipt_local FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: receipts trg_receipts_check_warehouse; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_receipts_check_warehouse BEFORE INSERT OR UPDATE OF warehouse_id ON public.receipts FOR EACH ROW EXECUTE FUNCTION public.check_document_warehouse();
+
+
+--
+-- Name: receipts trg_receipts_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_receipts_set_updated_at BEFORE UPDATE ON public.receipts FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
 -- Name: roles trg_roles_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER trg_roles_set_updated_at BEFORE UPDATE ON public.roles FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: shipment_containers trg_shipment_containers_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_shipment_containers_set_updated_at BEFORE UPDATE ON public.shipment_containers FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: shipment_international trg_shipment_international_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_shipment_international_set_updated_at BEFORE UPDATE ON public.shipment_international FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: shipment_lines trg_shipment_lines_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_shipment_lines_set_updated_at BEFORE UPDATE ON public.shipment_lines FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: shipment_local trg_shipment_local_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_shipment_local_set_updated_at BEFORE UPDATE ON public.shipment_local FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: shipments trg_shipments_check_warehouse; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_shipments_check_warehouse BEFORE INSERT OR UPDATE OF warehouse_id ON public.shipments FOR EACH ROW EXECUTE FUNCTION public.check_document_warehouse();
+
+
+--
+-- Name: shipments trg_shipments_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_shipments_set_updated_at BEFORE UPDATE ON public.shipments FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 
 --
@@ -1467,6 +2122,118 @@ ALTER TABLE ONLY public.item_serials
 
 ALTER TABLE ONLY public.locations
     ADD CONSTRAINT fk_locations_uom FOREIGN KEY (uom_id) REFERENCES public.uoms(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: receipt_international fk_receipt_international_carrier_role; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_international
+    ADD CONSTRAINT fk_receipt_international_carrier_role FOREIGN KEY (carrier_id, carrier_role) REFERENCES public.partner_roles(partner_id, role) ON DELETE RESTRICT;
+
+
+--
+-- Name: receipt_international fk_receipt_international_receipt_flow; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_international
+    ADD CONSTRAINT fk_receipt_international_receipt_flow FOREIGN KEY (receipt_id, flow) REFERENCES public.receipts(id, flow) ON DELETE CASCADE;
+
+
+--
+-- Name: receipt_lines fk_receipt_lines_lot_item; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_lines
+    ADD CONSTRAINT fk_receipt_lines_lot_item FOREIGN KEY (lot_id, item_id) REFERENCES public.lots(id, item_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: receipt_lines fk_receipt_lines_same_receipt_container; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_lines
+    ADD CONSTRAINT fk_receipt_lines_same_receipt_container FOREIGN KEY (container_id, receipt_id) REFERENCES public.receipt_containers(id, receipt_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: receipt_local fk_receipt_local_carrier_role; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_local
+    ADD CONSTRAINT fk_receipt_local_carrier_role FOREIGN KEY (carrier_id, carrier_role) REFERENCES public.partner_roles(partner_id, role) ON DELETE RESTRICT;
+
+
+--
+-- Name: receipt_local fk_receipt_local_receipt_flow; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_local
+    ADD CONSTRAINT fk_receipt_local_receipt_flow FOREIGN KEY (receipt_id, flow) REFERENCES public.receipts(id, flow) ON DELETE CASCADE;
+
+
+--
+-- Name: receipts fk_receipts_partner_role; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipts
+    ADD CONSTRAINT fk_receipts_partner_role FOREIGN KEY (partner_id, partner_role) REFERENCES public.partner_roles(partner_id, role) ON DELETE RESTRICT;
+
+
+--
+-- Name: shipment_international fk_shipment_international_carrier_role; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_international
+    ADD CONSTRAINT fk_shipment_international_carrier_role FOREIGN KEY (carrier_id, carrier_role) REFERENCES public.partner_roles(partner_id, role) ON DELETE RESTRICT;
+
+
+--
+-- Name: shipment_international fk_shipment_international_shipment_flow; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_international
+    ADD CONSTRAINT fk_shipment_international_shipment_flow FOREIGN KEY (shipment_id, flow) REFERENCES public.shipments(id, flow) ON DELETE CASCADE;
+
+
+--
+-- Name: shipment_lines fk_shipment_lines_lot_item; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_lines
+    ADD CONSTRAINT fk_shipment_lines_lot_item FOREIGN KEY (lot_id, item_id) REFERENCES public.lots(id, item_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: shipment_lines fk_shipment_lines_same_shipment_container; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_lines
+    ADD CONSTRAINT fk_shipment_lines_same_shipment_container FOREIGN KEY (container_id, shipment_id) REFERENCES public.shipment_containers(id, shipment_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: shipment_local fk_shipment_local_carrier_role; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_local
+    ADD CONSTRAINT fk_shipment_local_carrier_role FOREIGN KEY (carrier_id, carrier_role) REFERENCES public.partner_roles(partner_id, role) ON DELETE RESTRICT;
+
+
+--
+-- Name: shipment_local fk_shipment_local_shipment_flow; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_local
+    ADD CONSTRAINT fk_shipment_local_shipment_flow FOREIGN KEY (shipment_id, flow) REFERENCES public.shipments(id, flow) ON DELETE CASCADE;
+
+
+--
+-- Name: shipments fk_shipments_partner_role; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipments
+    ADD CONSTRAINT fk_shipments_partner_role FOREIGN KEY (partner_id, partner_role) REFERENCES public.partner_roles(partner_id, role) ON DELETE RESTRICT;
 
 
 --
@@ -1574,6 +2341,38 @@ ALTER TABLE ONLY public.partner_roles
 
 
 --
+-- Name: receipt_containers receipt_containers_receipt_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_containers
+    ADD CONSTRAINT receipt_containers_receipt_id_fkey FOREIGN KEY (receipt_id) REFERENCES public.receipts(id) ON DELETE CASCADE;
+
+
+--
+-- Name: receipt_lines receipt_lines_item_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_lines
+    ADD CONSTRAINT receipt_lines_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.items(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: receipt_lines receipt_lines_receipt_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipt_lines
+    ADD CONSTRAINT receipt_lines_receipt_id_fkey FOREIGN KEY (receipt_id) REFERENCES public.receipts(id) ON DELETE CASCADE;
+
+
+--
+-- Name: receipts receipts_warehouse_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.receipts
+    ADD CONSTRAINT receipts_warehouse_id_fkey FOREIGN KEY (warehouse_id) REFERENCES public.locations(id) ON DELETE RESTRICT;
+
+
+--
 -- Name: role_permissions role_permissions_permission_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1587,6 +2386,38 @@ ALTER TABLE ONLY public.role_permissions
 
 ALTER TABLE ONLY public.role_permissions
     ADD CONSTRAINT role_permissions_role_id_fkey FOREIGN KEY (role_id) REFERENCES public.roles(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: shipment_containers shipment_containers_shipment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_containers
+    ADD CONSTRAINT shipment_containers_shipment_id_fkey FOREIGN KEY (shipment_id) REFERENCES public.shipments(id) ON DELETE CASCADE;
+
+
+--
+-- Name: shipment_lines shipment_lines_item_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_lines
+    ADD CONSTRAINT shipment_lines_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.items(id) ON DELETE RESTRICT;
+
+
+--
+-- Name: shipment_lines shipment_lines_shipment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipment_lines
+    ADD CONSTRAINT shipment_lines_shipment_id_fkey FOREIGN KEY (shipment_id) REFERENCES public.shipments(id) ON DELETE CASCADE;
+
+
+--
+-- Name: shipments shipments_warehouse_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shipments
+    ADD CONSTRAINT shipments_warehouse_id_fkey FOREIGN KEY (warehouse_id) REFERENCES public.locations(id) ON DELETE RESTRICT;
 
 
 --
@@ -1628,4 +2459,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261224091007'),
     ('20261224210108'),
     ('20261225191010'),
-    ('20261225192335');
+    ('20261225192335'),
+    ('20261225194324');
