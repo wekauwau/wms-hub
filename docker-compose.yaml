@@ -27,7 +27,7 @@ services:
     profiles: ['tools']
     environment:
       DATABASE_URL: ${MIGRATION_DATABASE_URL}
-      DBMATE_MIGRATIONS_DIR: /work/packages/api/db/migrations
+      DBMATE_MIGRATIONS_DIR: ${DBMATE_MIGRATIONS_DIR:-packages/api/db/migrations}
       DBMATE_SCHEMA_FILE: /work/packages/api/db/schema.sql
     volumes:
       - ./packages/api/db:/work/packages/api/db
