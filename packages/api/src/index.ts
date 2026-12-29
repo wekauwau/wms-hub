@@ -1,16 +1,21 @@
-import Fastify from 'fastify'
+import { buildApp } from './app.js'
+import { loadEnv } from './config/env.js'
 
-const server = Fastify({ logger: true })
+const env = loadEnv()
+const app = await buildApp({ env })
 
-server.get('/health', async () => {
-  return { status: 'ok' }
-})
-
-const port = Number(process.env['API_PORT']) || 3000
+const closeSignals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM']
+for (const signal of closeSignals) {
+  process.once(signal, async () => {
+    app.log.info({ signal }, 'shutting down api server')
+    await app.close()
+    process.exit(0)
+  })
+}
 
 try {
-  await server.listen({ port, host: '0.0.0.0' })
+  await app.listen({ host: env.HOST, port: env.API_PORT })
 } catch (err) {
-  server.log.error(err)
+  app.log.error(err)
   process.exit(1)
 }
