@@ -11,7 +11,12 @@ Database setup is in place; backend and frontend prerequisites will be added onc
 
 ## Setup & Usage
 
-1. Copy `.env.example` to `.env` and adjust local credentials, `MIGRATION_DATABASE_URL`, and `DBMATE_MIGRATIONS_DIR` as needed. If your shell does not auto-load `.env`, source it before running commands that read exported vars (such as `pnpm db:codegen`).
+1. Copy `.env.example` to `.env` and adjust local credentials, `MIGRATION_DATABASE_URL`, and `DBMATE_MIGRATIONS_DIR` as needed. If your shell does not auto-load `.env`, export its variables before running commands that read them (such as `pnpm db:codegen`):
+
+```sh
+set -a && source .env && set +a
+```
+
 2. Install workspace dependencies:
 
 ```sh

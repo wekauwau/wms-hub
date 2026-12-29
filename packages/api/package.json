@@ -4,13 +4,20 @@
   "scripts": {
     "dev": "tsx watch --env-file=../../.env src/index.ts",
     "build": "tsc --build",
-    "start": "node --env-file=../../.env dist/index.js"
+    "start": "node --env-file=../../.env dist/index.js",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "fastify": "^5.12.10"
+    "@fastify/cors": "^11.4.3",
+    "@fastify/sensible": "^6.0.8",
+    "fastify": "^5.12.10",
+    "kysely": "^0.29.10",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tsconfig/node26": "^26.0.2",
+    "@types/pg": "^8.23.1",
     "kysely-codegen": "^0.20.0",
     "tsx": "^4.23.16"
   }
