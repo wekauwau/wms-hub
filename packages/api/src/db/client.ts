@@ -18,17 +18,13 @@ export function createDb(connectionString: string, max = 10) {
   return { db, pool }
 }
 
-/**
- * Runs a callback inside a transaction with a transaction-local actor ID
- * so audit/ledger triggers can read `public.current_actor_id()`.
- */
 export async function withActorTx<T>(
   db: DbClient,
   actorId: string | number | bigint,
   fn: (trx: DbTx) => Promise<T>,
 ): Promise<T> {
   return db.transaction().execute(async (trx) => {
-    await sql`SELECT set_config('app.actor_id', ${String(actorId)}, true)`.execute(trx)
+    await sql`SELECT set_config('app.current_actor_id', ${String(actorId)}, true)`.execute(trx)
     return fn(trx)
   })
 }
