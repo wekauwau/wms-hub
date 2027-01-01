@@ -20,6 +20,21 @@ const CHECK_CONSTRAINT_MAP: Record<string, MappedHttpError> = {
     code: 'NEGATIVE_STOCK',
     message: 'Quantity cannot be negative.',
   },
+  ck_location_hierarchy: {
+    statusCode: 422,
+    code: 'INVALID_LOCATION_HIERARCHY',
+    message: 'Location hierarchy violates parent/child rules.',
+  },
+  ck_purpose_zone_only: {
+    statusCode: 422,
+    code: 'INVALID_LOCATION_PURPOSE',
+    message: 'Location purpose is only allowed on zones.',
+  },
+  ck_capacity_with_uom: {
+    statusCode: 422,
+    code: 'INVALID_LOCATION_CAPACITY',
+    message: 'Capacity and UoM must both be provided or both omitted.',
+  },
 }
 
 export function mapPostgresError(err: unknown): MappedHttpError | null {

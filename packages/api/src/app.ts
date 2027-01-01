@@ -7,6 +7,7 @@ import { createDb, type DbClient } from './db/client.js'
 import { registerErrorHandler } from './plugins/error-handler.js'
 import { authRoutes } from './routes/auth.js'
 import { healthRoutes } from './routes/health.js'
+import { locationsRoutes } from './routes/locations.js'
 import { scanRoutes } from './routes/scan.js'
 
 export interface BuildAppOptions {
@@ -45,6 +46,7 @@ export async function buildApp(opts: BuildAppOptions) {
     isProduction: opts.env.NODE_ENV === 'production',
   })
   await app.register(scanRoutes, { db })
+  await app.register(locationsRoutes, { db })
 
   return app
 }
