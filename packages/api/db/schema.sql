@@ -1293,6 +1293,35 @@ CREATE TABLE public.schema_migrations (
 
 
 --
+-- Name: sessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sessions (
+    id bigint NOT NULL,
+    user_id bigint NOT NULL,
+    token_hash text NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: sessions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.sessions ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.sessions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: shipment_containers; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1930,6 +1959,22 @@ ALTER TABLE ONLY public.schema_migrations
 
 
 --
+-- Name: sessions sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sessions
+    ADD CONSTRAINT sessions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: sessions sessions_token_hash_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sessions
+    ADD CONSTRAINT sessions_token_hash_key UNIQUE (token_hash);
+
+
+--
 -- Name: shipment_containers shipment_containers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2242,6 +2287,13 @@ CREATE INDEX ix_ledger_stock_movements_ref_doc ON ledger.stock_movements USING b
 --
 
 CREATE INDEX ix_ledger_stock_movements_warehouse_time ON ledger.stock_movements USING btree (warehouse_id, occurred_at DESC);
+
+
+--
+-- Name: idx_sessions_user_active; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_sessions_user_active ON public.sessions USING btree (user_id) WHERE (revoked_at IS NULL);
 
 
 --
@@ -3075,6 +3127,14 @@ ALTER TABLE ONLY public.role_permissions
 
 
 --
+-- Name: sessions sessions_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sessions
+    ADD CONSTRAINT sessions_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
 -- Name: shipment_containers shipment_containers_shipment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3195,4 +3255,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261225191010'),
     ('20261225192335'),
     ('20261225194324'),
-    ('20261225195356');
+    ('20261225195356'),
+    ('20261230192055');

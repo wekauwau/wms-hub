@@ -261,6 +261,16 @@ export interface SchemaMigrations {
   version: string
 }
 
+export interface Sessions {
+  created_at: Generated<Timestamp>
+  expires_at: Timestamp
+  id: Generated<Int8>
+  last_seen_at: Generated<Timestamp>
+  revoked_at: Timestamp | null
+  token_hash: string
+  user_id: Int8
+}
+
 export interface ShipmentContainers {
   container_no: string
   container_type: string
@@ -441,6 +451,7 @@ export interface DB {
   role_permissions: RolePermissions
   roles: Roles
   schema_migrations: SchemaMigrations
+  sessions: Sessions
   shipment_containers: ShipmentContainers
   shipment_international: ShipmentInternational
   shipment_lines: ShipmentLines
