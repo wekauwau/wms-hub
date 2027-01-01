@@ -1,9 +1,11 @@
+import cookie from '@fastify/cookie'
 import cors from '@fastify/cors'
 import sensible from '@fastify/sensible'
 import Fastify from 'fastify'
 import type { Env } from './config/env.js'
 import { createDb, type DbClient } from './db/client.js'
 import { registerErrorHandler } from './plugins/error-handler.js'
+import { authRoutes } from './routes/auth.js'
 import { healthRoutes } from './routes/health.js'
 
 export interface BuildAppOptions {
@@ -22,6 +24,7 @@ export async function buildApp(opts: BuildAppOptions) {
   await app.register(cors, {
     origin: true,
   })
+  await app.register(cookie)
   await app.register(sensible)
 
   const ownsDb = !opts.db
@@ -36,6 +39,10 @@ export async function buildApp(opts: BuildAppOptions) {
 
   registerErrorHandler(app)
   await app.register(healthRoutes, { db })
+  await app.register(authRoutes, {
+    db,
+    isProduction: opts.env.NODE_ENV === 'production',
+  })
 
   return app
 }
